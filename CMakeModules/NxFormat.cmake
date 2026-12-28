@@ -15,7 +15,13 @@
 # without Zstandard is used, so the converter runs on Lichii's own bundled zstd
 # and the executable holds a single copy of it.
 #
-# Defines nxformat::static_nozstd when the converter is built.
+# MinGW cannot link the Windows release, which is built with MSVC (__chkstk,
+# _fltused). MinGW builds load its nxformat.dll at run time instead
+# (src/lichii/nx_tools_loader.cpp): the DLL is copied next to lichii.exe, and
+# Lichii still starts without it.
+#
+# Defines lichii_nxformat when the converter is built, and LICHII_NXFORMAT_DLL
+# for MinGW builds.
 set(LICHII_NXFORMAT_ROOT "" CACHE PATH "Unpacked nxformat release (empty: download the pinned one)")
 
 function(lichii_find_nxformat)
@@ -23,13 +29,7 @@ function(lichii_find_nxformat)
     set(tag V1.0.3)
     set(root "${LICHII_NXFORMAT_ROOT}")
     if (NOT root)
-        if (MINGW)
-            # The Windows release is built with MSVC: MinGW cannot link it (__chkstk, _fltused).
-            message(WARNING "NX converter disabled: the prebuilt nxformat library is built with "
-                            "MSVC and does not link in MinGW builds. Set LICHII_NXFORMAT_ROOT to "
-                            "a MinGW build of nxformat to build it. Loading .nx games is not affected.")
-            return()
-        elseif (WIN32 AND ARCHITECTURE_x86_64)
+        if (WIN32 AND ARCHITECTURE_x86_64)
             set(platform windows-x64)
             set(sha256 f96148cf062adaa0aed3069945f08e1d7537e38d490f714f3bb27767fc297066)
         elseif (APPLE)
@@ -53,40 +53,80 @@ function(lichii_find_nxformat)
             set(ext tar.gz)
         endif()
         set(name "nxformat-${version}-${platform}")
-        set(root "${CMAKE_BINARY_DIR}/externals/${name}")
-        if (NOT EXISTS "${root}/lib/cmake/nxformat/nxformatConfig.cmake")
+        set(cache_dir "${PROJECT_SOURCE_DIR}/.cache/nxformat")
+        set(root "${cache_dir}/${name}")
+        set(config "lib/cmake/nxformat/nxformatConfig.cmake")
+        if (NOT EXISTS "${root}/${config}")
+            # Builds configured at the same time share the cache, so only one may fill it. A source
+            # tree that can't be written or locked leaves the download in the build directory.
+            file(MAKE_DIRECTORY "${cache_dir}" RESULT locked)
+            foreach (path "${cache_dir}" "${cache_dir}/cmake.lock" "${root}.${ext}" "${root}" "${root}.tmp")
+                if (EXISTS "${path}" AND NOT IS_WRITABLE "${path}")
+                    set(locked "${path} is not writable")
+                endif()
+            endforeach()
+            if (locked EQUAL 0)
+                file(LOCK "${cache_dir}" DIRECTORY GUARD FUNCTION TIMEOUT 300 RESULT_VARIABLE locked)
+            endif()
+            if (NOT locked EQUAL 0)
+                set(cache_dir "${CMAKE_BINARY_DIR}/externals")
+                set(root "${cache_dir}/${name}")
+            endif()
+        endif()
+        if (NOT EXISTS "${root}/${config}")
             set(url "https://github.com/fab918/nxformat/releases/download/${tag}/${name}.${ext}")
-            set(archive "${CMAKE_BINARY_DIR}/externals/${name}.${ext}")
-            # The hash is checked here rather than by file(DOWNLOAD), which reports a failed
-            # download as a configure error.
-            file(DOWNLOAD "${url}" "${archive}" TLS_VERIFY ON STATUS status)
-            list(GET status 0 code)
-            if (code EQUAL 0)
+            set(archive "${cache_dir}/${name}.${ext}")
+            set(download ON)
+            if (EXISTS "${archive}")
                 file(SHA256 "${archive}" actual)
-                if (NOT actual STREQUAL sha256)
-                    set(code 1)
-                    set(status "${code};SHA-256 ${actual} does not match the pinned ${sha256}")
+                if (actual STREQUAL sha256)
+                    set(download OFF)
                 endif()
             endif()
-            if (NOT code EQUAL 0)
-                list(GET status 1 reason)
-                file(REMOVE "${archive}")
-                message(WARNING "NX converter disabled: could not download ${url} (${reason}). "
-                                "Reconfigure with network access, or set LICHII_NXFORMAT_ROOT to an "
-                                "unpacked nxformat release, to build it. Loading .nx games is not affected.")
-                return()
+            if (download)
+                message(STATUS "Downloading nxformat ${version}: ${url}")
+                # The hash is checked here rather than by file(DOWNLOAD), which reports a failed
+                # download as a configure error.
+                file(DOWNLOAD "${url}" "${archive}" TLS_VERIFY ON STATUS status)
+                list(GET status 0 code)
+                if (code EQUAL 0)
+                    file(SHA256 "${archive}" actual)
+                    if (NOT actual STREQUAL sha256)
+                        set(code 1)
+                        set(status "${code};SHA-256 ${actual} does not match the pinned ${sha256}")
+                    endif()
+                endif()
+                if (NOT code EQUAL 0)
+                    list(GET status 1 reason)
+                    file(REMOVE "${archive}")
+                    message(WARNING "NX converter disabled: could not download ${url} (${reason}). "
+                                    "Reconfigure with network access, or set LICHII_NXFORMAT_ROOT to an "
+                                    "unpacked nxformat release, to build it. Loading .nx games is not affected.")
+                    return()
+                endif()
             endif()
-            file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${root}")
+            # Unpack beside the release and rename, so an interrupted run never leaves half of one.
+            file(REMOVE_RECURSE "${root}" "${root}.tmp")
+            file(ARCHIVE_EXTRACT INPUT "${archive}" DESTINATION "${root}.tmp")
+            file(RENAME "${root}.tmp" "${root}")
         endif()
     endif()
 
     find_package(nxformat ${version} REQUIRED CONFIG PATHS "${root}/lib/cmake/nxformat" NO_DEFAULT_PATH)
-    set_target_properties(nxformat::static_nozstd PROPERTIES IMPORTED_GLOBAL TRUE)
-    set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_LIBRARIES zstd::zstd)
-    if (MSVC)
-        # The library is built against the release DLL runtime (/MD); Debug builds use /MDd.
-        set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_OPTIONS
-            "$<$<CONFIG:Debug>:/NODEFAULTLIB:msvcrt>")
+    add_library(lichii_nxformat INTERFACE)
+    if (MINGW)
+        target_include_directories(lichii_nxformat INTERFACE "${root}/include")
+        target_compile_definitions(lichii_nxformat INTERFACE NXFORMAT_STATIC LICHII_NXFORMAT_DYNAMIC)
+        set(LICHII_NXFORMAT_DLL "${NXFORMAT_RUNTIME}" CACHE INTERNAL "nxformat.dll loaded by MinGW builds")
+    else()
+        set_target_properties(nxformat::static_nozstd PROPERTIES IMPORTED_GLOBAL TRUE)
+        set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_LIBRARIES zstd::zstd)
+        if (MSVC)
+            # The library is built against the release DLL runtime (/MD); Debug builds use /MDd.
+            set_property(TARGET nxformat::static_nozstd APPEND PROPERTY INTERFACE_LINK_OPTIONS
+                "$<$<CONFIG:Debug>:/NODEFAULTLIB:msvcrt>")
+        endif()
+        target_link_libraries(lichii_nxformat INTERFACE nxformat::static_nozstd)
     endif()
     message(STATUS "nxformat ${nxformat_VERSION}: ${root}")
 endfunction()

@@ -161,6 +161,17 @@ VirtualDir NSP::GetExeFS() const {
     return exefs;
 }
 
+VirtualDir NSP::GetProgramExeFS() const {
+    if (GetStatus() != Loader::ResultStatus::Success) {
+        return nullptr;
+    }
+    if (IsExtractedType()) {
+        return GetExeFS();
+    }
+    const auto program = GetNCA(GetProgramTitleID(), ContentRecordType::Program);
+    return program != nullptr ? program->GetExeFS() : nullptr;
+}
+
 std::vector<std::shared_ptr<NCA>> NSP::GetNCAsCollapsed() const {
     if (extracted)
         LOG_WARNING(Service_FS, "called on an NSP that is of type extracted.");
@@ -296,6 +307,10 @@ void NSP::ReadNCAs(const std::vector<VirtualFile>& files) {
             ncas[cnmt.GetTitleID()][{cnmt.GetType(), ContentRecordType::Meta}] = nca;
 
             for (const auto& rec : cnmt.GetContentRecords()) {
+                if (rec.type >= ContentRecordType::Count) {
+                    continue;
+                }
+
                 const auto id_string = Common::HexToString(rec.nca_id, false);
                 auto next_file = GetNCAFileById(rec.nca_id);
 

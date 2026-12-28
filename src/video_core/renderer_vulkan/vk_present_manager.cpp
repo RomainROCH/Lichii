@@ -1,13 +1,19 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eglantine Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <optional>
 #include <thread>
 
 #include "common/display_hdr.h"
 #include "common/dkb_frame_trace.h"
+#include "common/nx2_activity.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 #include "common/thread.h"
@@ -23,6 +29,7 @@
 #include "video_core/renderer_vulkan/vk_present_manager.h"
 #include "video_core/renderer_vulkan/vk_scheduler.h"
 #include "video_core/renderer_vulkan/vk_swapchain.h"
+#include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_surface.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -215,8 +222,8 @@ PresentManager::PresentManager(const vk::Instance& instance_,
 }
 
 void PresentManager::StartPresentThread() {
-    use_present_thread = true;
     present_thread = std::jthread([this](std::stop_token token) { PresentThread(token); });
+    use_present_thread = true;
 }
 
 void PresentManager::LogPacing(const Frame* frame, std::chrono::steady_clock::duration took,
@@ -264,26 +271,26 @@ Frame* PresentManager::GetRenderFrame() {
     std::unique_lock lock{free_mutex};
     free_cv.wait(lock, [this] { return !free_queue.empty(); });
 
-    // Take the frame from the queue
     Frame* frame = free_queue.front();
-    free_queue.pop_front();
 
     // Wait for the presentation to be finished so all frame resources are free
-    frame->present_done.Wait();
+    const VkResult status = frame->present_done.Wait();
+    if (status == VK_ERROR_DEVICE_LOST) {
+        device.ReportLoss();
+    }
+    vk::Check(status);
     blocked_time.fetch_add((std::chrono::steady_clock::now() - waiting).count(),
                            std::memory_order_relaxed);
-    frame->present_done.Reset();
-    frame->color_space = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-    frame->present_spacing = {};
-    frame->game_frame_presents = 1;
-#ifdef EGLANTINE_STREAMLINE
-    frame->frame_gen = false;
-#endif
-
+    Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::FreeFrame, waiting);
+    frame->ResetForRender();
+    free_queue.pop_front();
     return frame;
 }
 
 void PresentManager::Present(Frame* frame) {
+#ifdef LICHII_ENABLE_VTX_HLE
+    frame->external_submission = false;
+#endif
     if (!use_present_thread && Settings::values.frame_gen.GetValue()) {
         // Frame generation was turned on from the status bar while a game runs. Earlier frames
         // were presented here, so none are in flight.
@@ -329,12 +336,19 @@ VkFormat PresentManager::GetFrameImageFormat(VkFormat image_view_format) const {
 
 void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat image_view_format,
                                    VkRenderPass rd, bool storage) {
+    CreateFrame(frame, width, height, GetFrameImageFormat(image_view_format), image_view_format, rd,
+                storage, memory_allocator);
+}
+
+void PresentManager::CreateFrame(Frame* frame, u32 width, u32 height, VkFormat frame_image_format,
+                                 VkFormat image_view_format, VkRenderPass rd, bool storage,
+                                 MemoryAllocator& allocator) {
     auto& dld = device.GetLogical();
 
     frame->width = width;
     frame->height = height;
     frame->format = image_view_format;
-    frame->image_format = GetFrameImageFormat(image_view_format);
+    frame->image_format = frame_image_format;
     frame->storage_capable = CanStoreToFrame(device.GetPhysical(), frame->image_format);
 
     const bool with_storage = storage && frame->storage_capable;
@@ -343,7 +357,7 @@ void PresentManager::RecreateFrame(Frame* frame, u32 width, u32 height, VkFormat
         storage_usage = VK_IMAGE_USAGE_STORAGE_BIT;
     }
 
-    frame->image = memory_allocator.CreateImage({
+    frame->image = allocator.CreateImage({
         .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .pNext = nullptr,
         .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
@@ -453,6 +467,9 @@ void PresentManager::PresentThread(std::stop_token token) {
     Common::SetCurrentThreadName("VulkanPresent");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    if (Settings::values.pin_gpu_threads.GetValue()) {
+        Common::PinCurrentThread(Common::PinnedRole::GuestCore);
+    }
     while (!token.stop_requested()) {
         std::unique_lock lock{queue_mutex};
         // Wait for presentation frames
@@ -475,7 +492,20 @@ void PresentManager::PresentThread(std::stop_token token) {
             // speed (#1772).
             const auto start = (std::max)(next_present, ready);
             SleepUntil(start);
-            CopyToSwapchain(frame);
+            try {
+                CopyToSwapchain(frame);
+            } catch (const vk::Exception& exception) {
+                LOG_ERROR(Render_Vulkan, "Present failed with {}, discarding frame",
+                          exception.what());
+                if (RecoverableAtPresent(exception.GetResult())) {
+                    swapchain.MarkSurfaceLost();
+                } else {
+                    swapchain.MarkOutdated();
+                }
+                // Only recycle the frame if discarding succeeds (signalling present_done);
+                // otherwise propagate so GetRenderFrame never deadlocks on an unsignalled fence.
+                DiscardFrame(frame);
+            }
             next_present = start + frame->present_spacing;
             if (Common::DkbFrameTrace::Enabled()) {
                 const auto presented = std::chrono::steady_clock::now();
@@ -570,7 +600,48 @@ void PresentManager::DiscardFrame(Frame* frame) {
     };
 
     std::scoped_lock submit_lock{scheduler.submit_mutex};
-    void(device.GetGraphicsQueue().Submit(submit_info, *frame->present_done));
+    const auto out_of_memory = [](VkResult result) {
+        return result == VK_ERROR_OUT_OF_HOST_MEMORY || result == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    };
+    VkResult result = device.GetGraphicsQueue().Submit(submit_info, *frame->present_done);
+    if (out_of_memory(result)) {
+        // A failed submit queues nothing, so the frame's fence would never signal and the next
+        // GetRenderFrame would wait for it for ever. Let the GPU finish its work, then try again.
+        LOG_ERROR(Render_Vulkan, "Discarding a frame failed with {}, retrying once the GPU is idle",
+                  string_VkResult(result));
+        // A device that cannot go idle may still use the semaphore and fence, so neither can be
+        // replaced: that failure is raised below.
+        result = device.GetLogical().WaitIdle();
+        if (result == VK_SUCCESS) {
+            result = device.GetGraphicsQueue().Submit(submit_info, *frame->present_done);
+            if (out_of_memory(result)) {
+                // The GPU is idle, so nothing uses the frame's semaphore or fence: replace them
+                // with an unsignalled semaphore and a signalled fence, as a discard would leave.
+                LOG_ERROR(Render_Vulkan, "Discarding a frame failed again with {}, resetting it",
+                          string_VkResult(result));
+                // Both are made before either is replaced: a creation that throws leaves the frame
+                // as it was, so a retry can still submit it.
+                auto& dld = device.GetLogical();
+                vk::Semaphore fresh_render_ready = dld.CreateSemaphore({
+                    .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = 0,
+                });
+                vk::Fence present_done = dld.CreateFence({
+                    .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+                    .pNext = nullptr,
+                    .flags = VK_FENCE_CREATE_SIGNALED_BIT,
+                });
+                frame->render_ready = std::move(fresh_render_ready);
+                frame->present_done = std::move(present_done);
+                return;
+            }
+        }
+    }
+    if (result == VK_ERROR_DEVICE_LOST) {
+        device.ReportLoss();
+    }
+    vk::Check(result);
 }
 
 void PresentManager::CopyToSwapchain(Frame* frame) {
@@ -581,12 +652,13 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
         }
     };
 #endif
-    bool requires_recreation = false;
-
-    for (u32 attempt = 0; attempt < MAX_PRESENT_ATTEMPTS; ++attempt) {
-        try {
+    auto began = std::chrono::steady_clock::now();
+    const PresentEnd end = RunPresentAttempts<vk::Exception>(
+        MAX_PRESENT_ATTEMPTS, swapchain.TakeSurfaceLost(),
+        [&](bool recreate, bool& submitted) {
+            began = std::chrono::steady_clock::now();
             // Recreate surface and swapchain if needed.
-            if (requires_recreation) {
+            if (recreate) {
 #ifdef __ANDROID__
                 surface = CreateSurface(instance, render_window.GetWindowInfo());
 #endif
@@ -596,22 +668,29 @@ void PresentManager::CopyToSwapchain(Frame* frame) {
             }
 
             // Draw to swapchain.
-            return CopyToSwapchainImpl(frame);
-        } catch (const vk::Exception& except) {
-            const VkResult result = except.GetResult();
-            if (result != VK_ERROR_SURFACE_LOST_KHR && result != VK_INCOMPLETE &&
-                result != VK_ERROR_OUT_OF_DATE_KHR && result != VK_ERROR_NATIVE_WINDOW_IN_USE_KHR) {
-                throw;
-            }
-
-            requires_recreation = true;
-        }
+            CopyToSwapchainImpl(frame, submitted);
+        },
+        [](const vk::Exception& except) { return RecoverableAtPresent(except.GetResult()); },
+        [&](const vk::Exception& except) {
+            swapchain.ReportRecovery(except.GetResult(), "present",
+                                     std::chrono::steady_clock::now() - began);
+        });
+    switch (end) {
+    case PresentEnd::Done:
+        break;
+    case PresentEnd::Retired:
+        swapchain.MarkSurfaceLost();
+        break;
+    case PresentEnd::Discarded:
+        DiscardFrame(frame);
+        break;
     }
-
-    DiscardFrame(frame);
+    if (RecreateAfterEnd(end)) {
+        swapchain.MarkOutdated();
+    }
 }
 
-void PresentManager::CopyToSwapchainImpl(Frame* frame) {
+void PresentManager::CopyToSwapchainImpl(Frame* frame, bool& submitted) {
     // The host's display starts the game's frames only while a session asks for it (a game whose
     // frame rate is unlocked), and not with frame generation, which spaces its own presents. The
     // swapchain is made with present ids the first time that happens, not before.
@@ -621,13 +700,22 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Recreate for size changes, SDR/HDR10/scRGB transitions, or a suboptimal swapchain.
     const bool is_suboptimal = swapchain.NeedsRecreation() || swapchain.IsOutDated();
+    const bool surface_changed = swapchain.SurfaceExtentChanged();
     const bool size_changed =
         swapchain.GetWidth() != frame->width || swapchain.GetHeight() != frame->height;
     const bool format_changed = swapchain.GetRequestedFormat() != frame->format;
     const bool color_space_changed = swapchain.GetRequestedColorSpace() != frame->color_space;
-    if (is_suboptimal || size_changed || format_changed || color_space_changed) {
+    if (is_suboptimal || surface_changed || size_changed || format_changed ||
+        color_space_changed) {
+        const VkExtent2D old_extent = swapchain.GetExtent();
         if (!RecreateSwapchain(frame)) {
             return;
+        }
+        if (surface_changed) {
+            const VkExtent2D new_extent = swapchain.GetExtent();
+            LOG_WARNING(Render_Vulkan,
+                        "The surface changed size under a {}x{} swapchain, recreated it at {}x{}",
+                        old_extent.width, old_extent.height, new_extent.width, new_extent.height);
         }
     } else if (frame->color_space == VK_COLOR_SPACE_HDR10_ST2084_EXT &&
                Common::DisplayHdrMonitor::Instance().Generation() != hdr_metadata_generation) {
@@ -649,9 +737,26 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
     }
 
     if (host_vsync) {
+        const auto waiting = std::chrono::steady_clock::now();
         WaitForDisplay();
+        Common::Nx2Activity::NoteDisplayWait(Common::Nx2Activity::DisplayWait::Acquire, waiting);
     }
+    // Bounded like CopyToSwapchain: a surface that keeps going out of date (or an acquire that
+    // keeps timing out) must not hold this frame for ever. The swapchain stays marked outdated,
+    // so the next frame recreates it again (RomainROCH, #2626).
+    u32 acquire_attempts = 0;
+#ifdef LICHII_ENABLE_VTX_HLE
+    const auto external_frame =
+        frame->external_submission ? std::optional{frame->index} : std::nullopt;
+    while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents,
+                                      external_frame)) {
+#else
     while (swapchain.AcquireNextImage(!use_present_thread, frame->game_frame_presents)) {
+#endif
+        if (++acquire_attempts >= MAX_PRESENT_ATTEMPTS) {
+            DiscardFrame(frame);
+            return;
+        }
         if (!RecreateSwapchain(frame)) {
             return;
         }
@@ -786,6 +891,8 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
 
     // Submit the image copy/blit to the swapchain
     {
+        const Swapchain::WaitScope waiting{swapchain, "swapchain copy submit",
+                                           swapchain.GetImageIndex(), scheduler.CurrentTick()};
         std::scoped_lock submit_lock{scheduler.submit_mutex};
         switch (const VkResult result =
                     device.GetGraphicsQueue().Submit(submit_info, *frame->present_done)) {
@@ -798,6 +905,7 @@ void PresentManager::CopyToSwapchainImpl(Frame* frame) {
             break;
         }
     }
+    submitted = true;
 
     // Present
 #ifdef EGLANTINE_STREAMLINE

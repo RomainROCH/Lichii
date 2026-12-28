@@ -219,6 +219,8 @@ public:
         u32 id;
         u32 value;
         std::function<void()> on_composited;
+        /// CoreTiming global time it is due, not before the releases queued ahead of it.
+        std::chrono::nanoseconds deadline;
     };
 
     Nx2PresentReleases(Core::Timing::CoreTiming& timing_,
@@ -267,7 +269,8 @@ public:
             if (!value) {
                 return std::nullopt;
             }
-            return Release{id, *value, std::move(on_composited)};
+            last_deadline = (std::max)(last_deadline, deadline);
+            return Release{id, *value, std::move(on_composited), last_deadline};
         } catch (const std::bad_alloc&) {
             return std::nullopt;
         }
@@ -281,6 +284,7 @@ private:
     std::shared_ptr<Nx2PresentReleaseQueue> queue;
     u32 id{};
     bool allocation_logged{};
+    std::chrono::nanoseconds last_deadline{};
 };
 
 } // namespace Service

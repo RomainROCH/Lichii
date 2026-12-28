@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include "common/logging.h"
 #include "common/assert.h"
 #include "input_common/input_engine.h"
@@ -78,7 +79,7 @@ void InputEngine::SetBattery(const PadIdentifier& identifier, Common::Input::Bat
             controller.battery = value;
         }
     }
-    TriggerOnBatteryChange(identifier, value);
+    TriggerOnBatteryChange(identifier);
 }
 
 void InputEngine::SetColor(const PadIdentifier& identifier, Common::Input::BodyColorStatus value) {
@@ -89,7 +90,7 @@ void InputEngine::SetColor(const PadIdentifier& identifier, Common::Input::BodyC
             controller.color = value;
         }
     }
-    TriggerOnColorChange(identifier, value);
+    TriggerOnColorChange(identifier);
 }
 
 void InputEngine::SetMotion(const PadIdentifier& identifier, int motion, const BasicMotion& value) {
@@ -112,7 +113,7 @@ void InputEngine::SetCamera(const PadIdentifier& identifier,
             controller.camera = value;
         }
     }
-    TriggerOnCameraChange(identifier, value);
+    TriggerOnCameraChange(identifier);
 }
 
 void InputEngine::SetNfc(const PadIdentifier& identifier, const Common::Input::NfcStatus& value) {
@@ -123,7 +124,7 @@ void InputEngine::SetNfc(const PadIdentifier& identifier, const Common::Input::N
             controller.nfc = value;
         }
     }
-    TriggerOnNfcChange(identifier, value);
+    TriggerOnNfcChange(identifier);
 }
 
 bool InputEngine::GetButton(const PadIdentifier& identifier, int button) const {
@@ -256,6 +257,42 @@ void InputEngine::ResetAnalogState() {
     }
 }
 
+void InputEngine::ResetControllerInput(const PadIdentifier& identifier) {
+    {
+        std::scoped_lock lock{mutex};
+        auto& controller = controller_list.at(identifier);
+        for (auto& [index, value] : controller.buttons) {
+            value = false;
+        }
+        for (auto& [index, value] : controller.hat_buttons) {
+            value = 0;
+        }
+        for (auto& [index, value] : controller.axes) {
+            value = 0.0f;
+        }
+        for (auto& [index, value] : controller.motions) {
+            value = {};
+        }
+    }
+
+    std::scoped_lock lock{mutex_callback};
+    for (const auto& [key, poller] : callback_list) {
+        if (poller.identifier != identifier || !poller.callback.on_change) {
+            continue;
+        }
+        switch (poller.type) {
+        case EngineInputType::Analog:
+        case EngineInputType::Button:
+        case EngineInputType::HatButton:
+        case EngineInputType::Motion:
+            poller.callback.on_change();
+            break;
+        default:
+            break;
+        }
+    }
+}
+
 void InputEngine::TriggerOnButtonChange(const PadIdentifier& identifier, int button, bool value) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
@@ -339,8 +376,7 @@ void InputEngine::TriggerOnAxisChange(const PadIdentifier& identifier, int axis,
     });
 }
 
-void InputEngine::TriggerOnBatteryChange(const PadIdentifier& identifier,
-                                         [[maybe_unused]] Common::Input::BatteryLevel value) {
+void InputEngine::TriggerOnBatteryChange(const PadIdentifier& identifier) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
         const InputIdentifier& poller = poller_pair.second;
@@ -353,8 +389,7 @@ void InputEngine::TriggerOnBatteryChange(const PadIdentifier& identifier,
     }
 }
 
-void InputEngine::TriggerOnColorChange(const PadIdentifier& identifier,
-                                       [[maybe_unused]] Common::Input::BodyColorStatus value) {
+void InputEngine::TriggerOnColorChange(const PadIdentifier& identifier) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
         const InputIdentifier& poller = poller_pair.second;
@@ -416,8 +451,7 @@ void InputEngine::TriggerOnMotionChange(const PadIdentifier& identifier, int mot
     });
 }
 
-void InputEngine::TriggerOnCameraChange(const PadIdentifier& identifier,
-                                        [[maybe_unused]] const Common::Input::CameraStatus& value) {
+void InputEngine::TriggerOnCameraChange(const PadIdentifier& identifier) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
         const InputIdentifier& poller = poller_pair.second;
@@ -430,8 +464,7 @@ void InputEngine::TriggerOnCameraChange(const PadIdentifier& identifier,
     }
 }
 
-void InputEngine::TriggerOnNfcChange(const PadIdentifier& identifier,
-                                     [[maybe_unused]] const Common::Input::NfcStatus& value) {
+void InputEngine::TriggerOnNfcChange(const PadIdentifier& identifier) {
     std::scoped_lock lock{mutex_callback};
     for (const auto& poller_pair : callback_list) {
         const InputIdentifier& poller = poller_pair.second;
@@ -460,13 +493,13 @@ bool InputEngine::IsInputIdentifierEqual(const InputIdentifier& input_identifier
 }
 
 void InputEngine::BeginConfiguration() {
-    std::scoped_lock lock{mutex_callback};
+    std::scoped_lock lock{mutex, mutex_callback};
     motion_baselines.clear();
     configuring = true;
 }
 
 void InputEngine::EndConfiguration() {
-    std::scoped_lock lock{mutex_callback};
+    std::scoped_lock lock{mutex, mutex_callback};
     motion_baselines.clear();
     configuring = false;
 }
@@ -480,6 +513,14 @@ int InputEngine::SetCallback(InputIdentifier input_identifier) {
     ++last_callback_key;
     callback_list.insert_or_assign(last_callback_key, std::move(input_identifier));
     return last_callback_key;
+}
+
+bool InputEngine::IsButtonBound(const PadIdentifier& identifier, int button) const {
+    std::scoped_lock lock{mutex_callback};
+    return std::ranges::any_of(callback_list, [&](const auto& entry) {
+        return entry.second.type == EngineInputType::Button && entry.second.index == button &&
+               entry.second.identifier == identifier;
+    });
 }
 
 void InputEngine::SetMappingCallback(MappingCallback callback) {

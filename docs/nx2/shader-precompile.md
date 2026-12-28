@@ -4,21 +4,26 @@
 
 ## What it does
 
-1. Turning it on writes `<shader dir>/<title id>/warm-compute.requested` and sets the game's own `precache_shaders` to Always in its config (`custom/<title id>.ini`), which the game's properties change back. It then runs the precache build (`ShaderWarmDialog`, `BuildWarmFiles`) on every CPU thread. The build reads the player's own game file with their own keys. It extracts every NVN2 program from the RomFS shader containers (BFSHA, BNSH, SARC, CGSB, SHN, BAHS, effect sets, `.ptcl`, zstd with the game's dictionaries) and from asset packs (below). Then it lowers the compute programs and writes them to `warm-compute.bin`. On OoT this takes about 5 s.
+1. Turning it on writes `<shader dir>/<title id>/warm-compute.requested` and sets the game's own `precache_shaders` to Always in its config (`custom/<title id>.ini`), which the game's properties change back. It then runs the precache build (`ShaderWarmDialog`, `BuildWarmFiles`) on every CPU thread. The build reads the player's own game file with their own keys. It extracts every NVN2 program from the RomFS shader containers (BFSHA, BNSH, SARC, CGSB, SHN, BAHS, NDSR, effect sets, `.ptcl`, zstd with the game's dictionaries) and from asset packs (below). Then it lowers the compute programs and writes them to `warm-compute.bin`. On OoT this takes about 5 s.
 2. On the next start of that game, the loading screen runs the precache before the game starts, whatever `precache_shaders` says. It also builds every graphics and compute pipeline the title's own cache v2 records hold, as `build_all_cached_shaders` does, but for this game only. Builds go through the normal `CreateComputePipeline` and `CreateGraphicsPipeline` on the shader job workers, so the driver's cache and Lichii's `vulkan_pipelines` file keep them. A matching `.done` marker (file contents, driver, device, cache version, SPIR-V emission stamp and settings) skips the compute precache on later starts until one of those changes.
 3. Skip, or closing the loading screen, stops the precache. After a Skip, `warm-compute.progress` records the compute keys already built for that marker stamp, and the next start builds only the rest, but only when the builds persist: the driver keeps its own pipeline cache, or Lichii's Vulkan pipeline cache is saved. In the second case the progress is written only after that save succeeds, and it is read back only when the boot loaded the saved cache file. A boot that couldn't load it deletes the progress before it saves its empty cache. Otherwise the next start builds every compute key again. A closed load writes no progress, because it doesn't save the driver pipeline cache.
 4. Turning the option off removes only the request; the game's `precache_shaders` stays as it is. "Delete Shader Precache" removes the request, the file, the marker, the count and the progress.
 
 The global setting keeps its meaning: Off, Ask and Always apply to every game, and the request is the per-game override. MoltenVK and the other renderers are unchanged.
 
+The game files give a compute program's local memory size, not its split between low and high addresses. For Kirby Air Riders and Ocarina of Time on NVIDIA's proprietary driver, the precache assumes a nonzero allocation is all low unless the title's loaded pipelines show a high allocation. This applies only to disposable builds without a pipeline binary store. Recorded values always win. A wrong guess can waste a build, but the game still translates from its own dispatch.
+
+Only the change from emission stamp `040cc308ae64fe7a` to `d344b490f8cba243` leaves every previously translatable program unchanged. For that pair, a matching old `.done` retries only entries with nonzero local memory and no split on the affected configurations. Other configurations keep their old marker. A further emission change, or a change to any other marker input, still requires a full pass.
+
 ## Asset packs (Kirby Air Riders)
 
 Kirby Air Riders keeps no shader archives. Its programs sit bare in `Asset/assets_a*.dat` (magic `PDAT`, 16.6 GB): there are 194,537 zstd members, and each is a FlatBuffer holding one compute program or a vertex and pixel pair. The reader is a port of Zachary McKenney's #1117 (40dadda7d5, b57bfc0457), without its recipe stack:
 
 - The builder scans unclassified RomFS files of 1 GiB or more unless they have a media extension.
-  It also checks for the `PDAT` header. For loose ExeFS dumps, this check only opens
-  `Asset/assets_*.dat` and `*.pdat` files so boot doesn't open every asset. A smaller PDAT pack
-  with another name is not discovered in a loose ExeFS dump.
+  It also checks for the `PDAT` header. For loose ExeFS dumps and `.nup` files, this check only
+  reads `Asset/assets_*.dat` and `*.pdat` files: probing every file opens each loose asset or
+  decodes each NUP member, which takes minutes for a game on a network drive. A smaller PDAT
+  pack with another name is not discovered in those formats.
 - `ScanFrames` reads the pack through bounded VFS reads, 64 MiB at a time, never the whole file. A zstd frame must parse to its end (`ZSTD_findFrameCompressedSize`) before it is inflated, so a stray magic costs nothing. The stop token is checked before each window. A read that returns less than asked before the pack's end fails the build like a stop, and the previous precache file stays.
 - `FindBarePrograms` reads each inflated member. A member is a native control section (magic `0x98761234`, version `0xc9`), its own length at +0x30 and its code length at +0x44, followed by the code. The stage comes from the control's stage byte (+0x56: 5 compute, 6 task, 7 mesh) or from the graphics header at the code's start.
 
@@ -63,7 +68,7 @@ A program found isn't a hit. It counts only when the warm file's key (code hash,
 
 ## Licences
 
-The asset pack reader is ported from Zachary McKenney's GPL-3.0 Lichii #1117, with credit in the source. The extractor is Lichii's own C++ port of PR #214's Python extractor. Its BNSH layout follows the MIT-licensed ShaderLibrary, as `shader_archives.cpp` credits. It contains no nxnative code. For reference: nxnative at 7ebb76eda8ec is MIT (seedds). Its bundled `spirv_cross_bin` is SPIRV-Cross under Apache-2.0, with MIT, CC-BY-4.0 and Khronos free-use notices. All of these may be redistributed in a GPL-3.0 app with their notices, but nothing here bundles or ports them.
+The asset pack reader is ported from Zachary McKenney's GPL-3.0 Lichii #1117, with credit in the source. The extractor is Lichii's own C++ port of PR #214's Python extractor. Its BNSH layout follows the MIT-licensed ShaderLibrary, as `shader_archives.cpp` credits. The NDSR pack layout (Donkey Kong Bananza's upscaler) comes from MIT-licensed nxnative's `ndsr_shaders`, credited in the source; the reader itself is new code. nxnative at 7ebb76eda8ec is MIT (seedds). Its bundled `spirv_cross_bin` is SPIRV-Cross under Apache-2.0, with MIT, CC-BY-4.0 and Khronos free-use notices. All of these may be redistributed in a GPL-3.0 app with their notices, but nothing here bundles or ports them.
 
 ## Rules
 
