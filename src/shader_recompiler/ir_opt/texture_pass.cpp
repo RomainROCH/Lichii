@@ -155,6 +155,9 @@ u32 SaturatingSub(u32 lhs, u32 rhs) {
 
 // Whether a descriptor is an array, which the descriptor limits shrink. A texture the shader
 // indexes stays one when they leave it a single element.
+[[nodiscard]] bool IsDescriptorArray(const TextureBufferDescriptor& desc) noexcept {
+    return desc.count > 1;
+}
 [[nodiscard]] bool IsDescriptorArray(const TextureDescriptor& desc) noexcept {
     return desc.count > 1 || desc.is_descriptor_array;
 }
@@ -175,7 +178,7 @@ u32 DynamicSampledTextureCap(const Info& info, const HostTranslateInfo& host_inf
     auto const resource_limit = (std::max)(1U, host_info.max_per_stage_resources);
     if (dynamic_arrays > 0) {
         auto const sampler_static_count = StaticDescriptorCount(info.texture_descriptors);
-        auto const sampled_static_count = NumDescriptors(info.texture_buffer_descriptors) + sampler_static_count;
+        auto const sampled_static_count = StaticDescriptorCount(info.texture_buffer_descriptors) + sampler_static_count;
         auto const resource_static_count =
             NumDescriptors(info.constant_buffer_descriptors)
             + NumDescriptors(info.storage_buffers_descriptors)
@@ -189,6 +192,38 @@ u32 DynamicSampledTextureCap(const Info& info, const HostTranslateInfo& host_inf
         return (std::max)(1U, (std::min)(sampled_cap, resource_cap));
     }
     return (std::min)({DESCRIPTOR_MAX_COUNT, sampled_limit, sampler_limit, resource_limit});
+}
+
+u32 TightenSampledTextureCap(const Info& info, const HostTranslateInfo& host_info, u32 cap,
+                             u32 buffers_and_images) {
+    const u32 texel_buffers = NumDescriptors(info.texture_buffer_descriptors);
+    if (texel_buffers > host_info.max_per_stage_descriptor_sampled_images ||
+        texel_buffers > host_info.max_descriptor_set_sampled_images ||
+        u64{texel_buffers} + buffers_and_images > host_info.max_per_stage_resources) {
+        return 1;
+    }
+    const u32 budget = (std::min)({host_info.max_per_stage_descriptor_samplers,
+                                 host_info.max_descriptor_set_samplers,
+                                 SaturatingSub(host_info.max_per_stage_descriptor_sampled_images,
+                                               texel_buffers),
+                                 SaturatingSub(host_info.max_descriptor_set_sampled_images,
+                                               texel_buffers),
+                                 SaturatingSub(SaturatingSub(host_info.max_per_stage_resources,
+                                                            buffers_and_images),
+                                               texel_buffers)});
+    u32 low = 1;
+    while (low < cap) {
+        const u32 mid = low + (cap - low + 1) / 2;
+        const u64 samplers = std::accumulate(
+            info.texture_descriptors.cbegin(), info.texture_descriptors.cend(), u64{0},
+            [mid](u64 sum, const auto& desc) { return sum + (std::min)(desc.count, mid); });
+        if (samplers <= budget) {
+            low = mid;
+        } else {
+            cap = mid - 1;
+        }
+    }
+    return low;
 }
 
 // Whether opcode is an instruction past the texture pass reading a texture (or a texel buffer).
@@ -2099,9 +2134,19 @@ void LimitSampledTextureArrays(IR::Program& program, const HostTranslateInfo& ho
             original_samplers + NumDescriptors(info.texture_buffer_descriptors))) {
         return;
     }
-    CapTextureArrays(program, DynamicSampledTextureCap(info, host_info, arrays));
-    const u32 samplers = NumDescriptors(info.texture_descriptors);
-    const u32 sampled = samplers + NumDescriptors(info.texture_buffer_descriptors);
+    const u32 cap = DynamicSampledTextureCap(info, host_info, arrays);
+    CapTextureArrays(program, cap);
+    const u32 texel_buffers = NumDescriptors(info.texture_buffer_descriptors);
+    u32 samplers = NumDescriptors(info.texture_descriptors);
+    if (!fit(samplers, samplers + texel_buffers)) {
+        // Only tighten the legacy cap if the actual descriptors still exceed the limits.
+        const u32 tighter_cap = TightenSampledTextureCap(info, host_info, cap, buffers_and_images);
+        if (tighter_cap < cap) {
+            CapTextureArrays(program, tighter_cap);
+            samplers = NumDescriptors(info.texture_descriptors);
+        }
+    }
+    const u32 sampled = samplers + texel_buffers;
     if (!fit(samplers, sampled)) {
         throw NotImplementedException(
             "Texture arrays exceed descriptor limits: samplers={}, sampled={}, resources={}",

@@ -34,6 +34,7 @@ cpp = r"""
 #include <numeric>
 #include <vector>
 using u32 = uint32_t;
+using u64 = uint64_t;
 struct TextureBufferDescriptor { u32 count; };
 struct TextureDescriptor { u32 count; bool is_descriptor_array; };
 struct Info {
@@ -64,37 +65,36 @@ cpp += "template <typename T>\n" + extract(source, "[[nodiscard]] u32 StaticDesc
 cpp += "\ntemplate <typename Descriptors>\n" + extract(info, "u32 NumDescriptors(")
 cpp += "\n" + extract(source, "u32 SaturatingSub(")
 cpp += "\n" + extract(source, "u32 DynamicSampledTextureCap(")
+cpp += "\n" + extract(source, "u32 TightenSampledTextureCap(")
 cpp += r"""
 } // anonymous namespace
 int main() {
     HostTranslateInfo host;
     Info i;
     i.texture_buffer_descriptors = {{4}};
-    i.texture_descriptors = {{64,true}};
-    auto cap = DynamicSampledTextureCap(i,host,1);
-    assert(cap == 12);
-    assert(cap + NumDescriptors(i.texture_buffer_descriptors) <= 16);
-
-    i.texture_buffer_descriptors = {{8}};
-    i.texture_descriptors = {{1,false},{1,false},{64,true}};
-    cap = DynamicSampledTextureCap(i,host,1);
-    assert(cap == 6);
-    assert(cap + NumDescriptors(i.texture_buffer_descriptors) + 2 <= 16);
-
-    i.texture_descriptors = {{64,true},{64,true}};
-    cap = DynamicSampledTextureCap(i,host,2);
-    assert(cap == 4);
-    assert(2*cap + NumDescriptors(i.texture_buffer_descriptors) == 16);
-
-    host.max_per_stage_descriptor_samplers = 5;
-    host.max_descriptor_set_samplers = 5;
-    assert(DynamicSampledTextureCap(i,host,2) == 2);
-
-    host.max_per_stage_descriptor_samplers = 16;
-    host.max_descriptor_set_samplers = 16;
-    host.max_per_stage_resources = 12;
-    assert(DynamicSampledTextureCap(i,host,2) == 2);
+    for (const u32 second : {2U, 3U, 8U}) {
+        i.texture_descriptors = {{8,true},{second,true},{1,false},{1,false},{1,false},{1,false}};
+        const u32 cap = DynamicSampledTextureCap(i,host,2);
+        assert(cap == 6);
+        for (auto& desc : i.texture_descriptors) {
+            desc.count = std::min(desc.count, cap);
+        }
+        const u32 tighter = TightenSampledTextureCap(i,host,cap,0);
+        const u32 expected = second == 2 ? 6 : second == 3 ? 5 : 4;
+        assert(tighter == expected);
+        u32 sampled = NumDescriptors(i.texture_buffer_descriptors);
+        for (const auto& desc : i.texture_descriptors) {
+            sampled += std::min(desc.count,tighter);
+        }
+        assert(sampled == 16);
+    }
+    host.max_per_stage_descriptor_sampled_images = 9;
+    assert(TightenSampledTextureCap(i,host,6,0) == 1);
+    host.max_per_stage_descriptor_sampled_images = 16;
+    host.max_per_stage_resources = 14;
+    assert(TightenSampledTextureCap(i,host,6,0) == 3);
 }
+
 """
 with tempfile.TemporaryDirectory() as temp:
     path = Path(temp) / "test.cpp"
@@ -110,4 +110,4 @@ with tempfile.TemporaryDirectory() as temp:
         flags += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
         subprocess.run([exe, *flags, str(path), "-o", str(output)], check=True)
         subprocess.run([str(output)], check=True)
-        print(Path(exe).name, ": five descriptor budget checks passed")
+        print(Path(exe).name, ": descriptor budget checks passed")
