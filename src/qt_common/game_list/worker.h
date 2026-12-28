@@ -12,6 +12,8 @@
 #include <string>
 #include <vector>
 
+#include <QFuture>
+#include <QHash>
 #include <QList>
 #include <QObject>
 #include <QRunnable>
@@ -22,6 +24,7 @@
 #include "frontend_common/play_time_manager.h"
 #include "qt_common/config/uisettings.h"
 #include "qt_common/game_list/patch_cache.h"
+#include "qt_common/game_list/scan_cache.h"
 
 namespace Core {
 class System;
@@ -49,7 +52,8 @@ public:
                             FileSys::ManualContentProvider* provider_,
                             QVector<UISettings::GameDir>& game_dirs_,
                             const PlayTime::PlayTimeManager& play_time_manager_,
-                            Core::System& system_);
+                            Core::System& system_, QStringList changed_paths = {},
+                            bool publish_snapshot = true);
     ~GameListWorker() override;
 
     /// Starts the processing of directory tree information.
@@ -67,6 +71,7 @@ public:
      * DonePopulating is called on the model when processing completes.
      */
     void ProcessEvents(GameListModel* model);
+    QFuture<bool> CheckWatchChanges(const QStringList& paths) const;
 
 signals:
     void DataAvailable();
@@ -76,26 +81,25 @@ private:
     void RecordEvent(F&& func);
 
 private:
-    void AddTitlesToGameList(GameListDir* parent_dir, GameListItemType parent_type);
-
-    enum class ScanTarget {
-        FillManualContentProvider,
-        PopulateGameList,
-    };
-
-    void ScanFileSystem(ScanTarget target, const std::vector<std::filesystem::path>& files,
-                        GameListDir* parent_dir);
+    QList<GameListScanCache::Row> ScanInstalledTitles(GameListItemType type);
+    std::optional<QList<GameListScanCache::Row>> ScanFile(const QString& path);
+    void ScanManualContent(const QString& path, GameListScanCache::File& cached);
+    bool RestoreManualContent(const QString& path, const GameListScanCache::File& cached);
+    void PublishRows(const GameListScanCache::Cache& cache, bool reset);
+    const QByteArray& TitleConfiguration(u64 program_id);
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;
-    QVector<UISettings::GameDir>& game_dirs;
+    QVector<UISettings::GameDir> game_dirs;
     const PlayTime::PlayTimeManager& play_time_manager;
+    QStringList changed_paths;
+    bool publish_snapshot;
+    QHash<QString, GameListScanCache::Directory> watched_directories;
+    QHash<QString, GameListScanCache::Stamp> watched_files;
+    QStringList loose_roots;
 
-    QStringList watch_list;
-    FileSys::GameListApplicationPaths application_paths;
     GameListPatchCache patch_cache;
-    /// Loose dumps found by this scan, sized after the list is shown.
-    std::vector<std::string> loose_dumps;
+    QMap<quint64, QByteArray> title_configurations;
 
     std::mutex lock;
     std::condition_variable cv;

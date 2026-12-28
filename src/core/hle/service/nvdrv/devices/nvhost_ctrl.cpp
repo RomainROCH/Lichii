@@ -29,7 +29,17 @@ nvhost_ctrl::nvhost_ctrl(Core::System& system_, EventInterface& events_interface
       syncpoint_manager{core_.GetSyncpointManager()} {}
 
 nvhost_ctrl::~nvhost_ctrl() {
+    // A wait still registered on Host1x's syncpoint manager would run after this device is gone,
+    // writing its event's status and signalling its freed KEvent. The syncpoint can still be
+    // incremented: by the GPU's fencing thread and by Host1x's device lists (Nvdec, Vic), which
+    // outlive nvdrv at shutdown, and by anything at all when the guest closes this device during
+    // play. Deregistering returns once an action already running has finished.
+    auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
     for (auto& event : events) {
+        if (event.wait_handle != 0) {
+            host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
+            event.wait_handle = {};
+        }
         if (!event.registered) {
             continue;
         }
@@ -148,17 +158,27 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
 
     must_unmark_fail = false;
 
+    // After more than two cleared waits on a slot, the wait is made here, with the application
+    // stalled, until the value is reached. That can be never: a fence whose increments were
+    // dropped (a closed channel's bank left by CompleteSyncpoint), or a GPU hang. It gives up
+    // when emulation shuts down, so the services' close no longer waits for it; the guest stays
+    // suspended as shutdown left it, and the reply is not written.
+    enum class Escalated { No, Reached, Stopped };
     const auto check_failing = [&]() {
-        if (events[slot].fails > 2) {
-            {
-                auto lk = system.StallApplication();
-                host1x_syncpoint_manager.WaitHost(fence_id, target_value);
-                system.UnstallApplication();
-            }
-            params.value.raw = target_value;
-            return true;
+        if (events[slot].fails <= 2) {
+            return Escalated::No;
         }
-        return false;
+        const bool reached = WaitHostStalled(
+            host1x_syncpoint_manager, fence_id, target_value, system.StopToken(),
+            [this] { return system.StallApplication(); }, [this] { system.UnstallApplication(); });
+        if (!reached) {
+            LOG_WARNING(Service_NVDRV,
+                        "Escalated wait for syncpt_id={} threshold={} stopped before the value",
+                        fence_id, target_value);
+            return Escalated::Stopped;
+        }
+        params.value.raw = target_value;
+        return Escalated::Reached;
     };
 
     if (slot >= MaxNvEvents) {
@@ -166,7 +186,7 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
     }
 
     if (params.timeout == 0) {
-        if (check_failing()) {
+        if (check_failing() == Escalated::Reached) {
             events[slot].fails = 0;
             return NvResult::Success;
         }
@@ -183,9 +203,15 @@ NvResult nvhost_ctrl::IocCtrlEventWait(IocCtrlEventWaitParams& params, bool is_a
         return NvResult::BadParameter;
     }
 
-    if (check_failing()) {
+    switch (check_failing()) {
+    case Escalated::Reached:
         event.fails = 0;
         return NvResult::Success;
+    case Escalated::Stopped:
+        // Shutting down: no new wait is registered.
+        return NvResult::Timeout;
+    case Escalated::No:
+        break;
     }
 
     params.value.raw = 0;
@@ -290,12 +316,19 @@ NvResult nvhost_ctrl::IocCtrlClearEventWait(IocCtrlEventClearParams& params) {
     if (!event.registered) {
         return NvResult::BadParameter;
     }
-    if (event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel) ==
-        EventState::Waiting) {
+    const EventState previous =
+        event.status.exchange(EventState::Cancelling, std::memory_order_acq_rel);
+    // Deregistered whatever the state was: a callback that already moved the event to
+    // Signalling is still running, and returning before it ends would let a new wait reuse the
+    // slot and the old callback's last store mark it Signalled. Deregistering waits for a
+    // running callback, which does not take events_mutex.
+    if (event.wait_handle != 0) {
         auto& host1x_syncpoint_manager = system.Host1x().GetSyncpointManager();
         host1x_syncpoint_manager.DeregisterHostAction(event.assigned_syncpt, event.wait_handle);
-        syncpoint_manager.UpdateMin(event.assigned_syncpt);
         event.wait_handle = {};
+    }
+    if (previous == EventState::Waiting) {
+        syncpoint_manager.UpdateMin(event.assigned_syncpt);
     }
     event.fails++;
     event.status.store(EventState::Cancelled, std::memory_order_release);

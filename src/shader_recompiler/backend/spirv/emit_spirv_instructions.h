@@ -1,11 +1,15 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
 
+#include <array>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include <sirit/sirit.h>
@@ -43,6 +47,7 @@ void EmitDemoteToHelperInvocation(EmitContext& ctx);
 void EmitBarrier(EmitContext& ctx);
 void EmitWorkgroupMemoryBarrier(EmitContext& ctx);
 void EmitDeviceMemoryBarrier(EmitContext& ctx);
+void EmitWarpSharedMemoryBarrier(EmitContext& ctx);
 void EmitBarrierVoteInit(EmitContext& ctx, u32 offset);
 void EmitBarrierVote(EmitContext& ctx, Id cond, u32 offset, u32 size);
 void EmitVotedBarrier(EmitContext& ctx, u32 offset, u32 size);
@@ -108,16 +113,16 @@ Id EmitUndefU8(EmitContext& ctx);
 Id EmitUndefU16(EmitContext& ctx);
 Id EmitUndefU32(EmitContext& ctx);
 Id EmitUndefU64(EmitContext& ctx);
-void EmitLoadGlobalU8(EmitContext& ctx);
-void EmitLoadGlobalS8(EmitContext& ctx);
-void EmitLoadGlobalU16(EmitContext& ctx);
-void EmitLoadGlobalS16(EmitContext& ctx);
+Id EmitLoadGlobalU8(EmitContext& ctx, IR::Inst* inst, Id address);
+Id EmitLoadGlobalS8(EmitContext& ctx, IR::Inst* inst, Id address);
+Id EmitLoadGlobalU16(EmitContext& ctx, IR::Inst* inst, Id address);
+Id EmitLoadGlobalS16(EmitContext& ctx, IR::Inst* inst, Id address);
 Id EmitLoadGlobal32(EmitContext& ctx, IR::Inst* inst, Id address);
 Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address);
 Id EmitLoadGlobal128(EmitContext& ctx, IR::Inst* inst, Id address);
 void EmitWriteGlobalU8(EmitContext& ctx);
 void EmitWriteGlobalS8(EmitContext& ctx);
-void EmitWriteGlobalU16(EmitContext& ctx);
+void EmitWriteGlobalU16(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitWriteGlobalS16(EmitContext& ctx);
 void EmitWriteGlobal32(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
 void EmitWriteGlobal64(EmitContext& ctx, IR::Inst* inst, Id address, Id value);
@@ -360,6 +365,7 @@ Id EmitSharedAtomicAnd32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicOr32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicXor32(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32(EmitContext& ctx, Id pointer_offset, Id value);
+Id EmitSharedAtomicCompareExchange32(EmitContext& ctx, Id pointer_offset, Id comparator, Id value);
 Id EmitSharedAtomicExchange64(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitSharedAtomicExchange32x2(EmitContext& ctx, Id pointer_offset, Id value);
 Id EmitStorageAtomicIAdd32(EmitContext& ctx, const IR::Value& binding, const IR::Value& offset,
@@ -502,7 +508,7 @@ Id EmitConvertU64F32(EmitContext& ctx, Id value);
 Id EmitConvertU64F64(EmitContext& ctx, Id value);
 Id EmitConvertU64U32(EmitContext& ctx, Id value);
 Id EmitConvertU32U64(EmitContext& ctx, Id value);
-Id EmitConvertF16F32(EmitContext& ctx, Id value);
+Id EmitConvertF16F32(EmitContext& ctx, IR::Inst* inst, Id value);
 Id EmitConvertF32F16(EmitContext& ctx, Id value);
 Id EmitConvertF32F64(EmitContext& ctx, Id value);
 Id EmitConvertF64F32(EmitContext& ctx, Id value);
@@ -658,8 +664,22 @@ void DefineSoftwareMatrixFunctions(EmitContext& ctx, const IR::Program& program)
 void PatchCooperativeHmma(std::vector<u32>& code, const CooperativeHmmaTypes& types);
 /// Whether a program's K=16 HMMA runs on 16x8x16 cooperative matrices.
 bool UsesCooperativeHmma(const Profile& profile, const IR::Program& program);
-/// Appends the shared memory of the 16x16x16 HMMA path to a program that runs it, and returns the
-/// word where it starts.
+/// Appends the shared memory of the 16x16x16 or 8x16x16 HMMA path to a program that runs it, and
+/// returns the word where it starts.
 std::optional<u32> ReserveCooperativeHmmaScratch(const Profile& profile, IR::Program& program);
+/// The multiply-adds whose D stays a matrix for the next one's C. With within_block, only where
+/// both are in the same block.
+std::unordered_set<const IR::Inst*> FindChainedHmmaResults(const IR::Program& program,
+                                                           bool within_block);
+std::unordered_map<const IR::Inst*, const IR::Inst*> FindHmmaPairs(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results);
+std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>> FindHmmaOperandSources(
+    const IR::Program& program, const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs);
+/// Whether every multiply-add is emitted after the ones it takes a matrix from (the analyses above
+/// assume it; when it does not hold the shader keeps the plain cooperative path).
+bool HmmaEmissionOrderHolds(
+    const IR::Program& program, const std::unordered_set<const IR::Inst*>& chained_results,
+    const std::unordered_map<const IR::Inst*, const IR::Inst*>& pairs,
+    const std::unordered_map<const IR::Inst*, std::array<const IR::Inst*, 2>>& operand_sources);
 
 } // namespace Shader::Backend::SPIRV

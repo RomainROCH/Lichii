@@ -19,6 +19,7 @@
 
 #include "common/hex_util.h"
 #include "common/logging.h"
+#include "common/nextendo_switch2.h"
 #include "common/settings.h"
 #include "common/uuid.h"
 #include "core/core.h"
@@ -27,6 +28,7 @@
 #include "core/hle/service/acc/nextendo_id_token.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/hle_ipc.h"
+#include "core/internal_network/local_redirect.h"
 
 namespace Service::Account::Nextendo {
 
@@ -156,10 +158,23 @@ Common::UUID CurrentProfile(const Core::System& system) {
 }
 
 std::optional<Common::Nextendo::Account> LinkedAccount(const Common::UUID& profile) {
-    if (!Common::Nextendo::OnlinePlayActive()) {
+    if (!Network::LocalRedirect::OnlinePlayAllowed()) {
         return std::nullopt;
     }
     return Common::Nextendo::LoadAccount(profile);
+}
+
+std::optional<std::string> Switch2Nickname(u64 program_id, const Common::UUID& profile,
+                                           std::size_t size) {
+    if (!Common::Nextendo::OnlinePlayActive() ||
+        Common::Nextendo::FindSwitch2Title(program_id) == nullptr) {
+        return std::nullopt;
+    }
+    const auto account = Common::Nextendo::LoadAccount(profile);
+    if (!account || account->username.empty()) {
+        return std::nullopt;
+    }
+    return Common::Nextendo::ProfileNickname(account->username, size);
 }
 
 std::string BuildIdToken(Core::System& system, const Common::Nextendo::Account& account) {

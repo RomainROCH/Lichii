@@ -8,10 +8,40 @@
 TEST_CASE("Overlap write-backs stay on only for the tested titles",
           "[video_core][texture_cache][writeback]") {
     using namespace VideoCommon::WritebackSwitches;
-    REQUIRE(WritebackDefault(DuskbloodsNetworkTestProgramId));
-    REQUIRE(WritebackDefault(KirbyForgottenLandNs2eProgramId));
-    REQUIRE_FALSE(WritebackDefault(0));
-    REQUIRE_FALSE(WritebackDefault(0x01004D300C5AE000ULL));
-    REQUIRE_FALSE(WritebackDefault(0x04007EF01F8AE000ULL));
-    REQUIRE_FALSE(WritebackDefault(0x0400486024DEC000ULL));
+    using Settings::RendererBackend;
+    for (const RendererBackend backend : {RendererBackend::Vulkan, RendererBackend::Null}) {
+        REQUIRE(WritebackDefault(DuskbloodsNetworkTestProgramId, backend));
+        REQUIRE(WritebackDefault(KirbyForgottenLandNs2eProgramId, backend));
+        REQUIRE(WritebackDefault(KirbyAirRidersProgramId, backend));
+        REQUIRE_FALSE(WritebackDefault(0, backend));
+        REQUIRE_FALSE(WritebackDefault(0x01004D300C5AE000ULL, backend));
+        // Ocarina of Time: write-backs regress Castle Town (#2038), and #818's stale-upload skip
+        // is its frame rate.
+        REQUIRE_FALSE(WritebackDefault(0x0400486024DEC000ULL, backend));
+    }
+    // Fortune's Weave: Vulkan only, stale-page uploads included.
+    REQUIRE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Vulkan));
+    REQUIRE_FALSE(WritebackDefault(FireEmblemFortunesWeaveProgramId, RendererBackend::Null));
+}
+
+TEST_CASE("Kirby Air Riders has no join write-backs", "[video_core][texture_cache][writeback]") {
+    using namespace VideoCommon::WritebackSwitches;
+    using Settings::RendererBackend;
+    for (const RendererBackend backend : {RendererBackend::Vulkan, RendererBackend::Null}) {
+        REQUIRE_FALSE(JoinWritebackDefault(KirbyAirRidersProgramId, backend));
+        REQUIRE_FALSE(JoinWritebackDefault(0, backend));
+        REQUIRE(JoinWritebackDefault(DuskbloodsNetworkTestProgramId, backend));
+        REQUIRE(JoinWritebackDefault(KirbyForgottenLandNs2eProgramId, backend));
+        REQUIRE(JoinWritebackDefault(FireEmblemFortunesWeaveProgramId, backend) ==
+                (backend == RendererBackend::Vulkan));
+    }
+}
+
+TEST_CASE("Only Kirby and the Forgotten Land resizes targets without write-backs",
+          "[video_core][texture_cache][writeback]") {
+    using namespace VideoCommon::WritebackSwitches;
+    STATIC_REQUIRE(SkipsResizedTargets(KirbyForgottenLandNs2eProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(DuskbloodsNetworkTestProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(FireEmblemFortunesWeaveProgramId));
+    STATIC_REQUIRE_FALSE(SkipsResizedTargets(0));
 }

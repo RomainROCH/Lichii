@@ -6,15 +6,16 @@
 #include <functional>
 #include <utility>
 #include <QDesktopServices>
+#include <QDialogButtonBox>
 #include <QFile>
 #include <QGridLayout>
+#include <QHash>
 #include <QIcon>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
 #include <QLocale>
-#include <QPainter>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -22,19 +23,20 @@
 #include <QUrl>
 #include <QVBoxLayout>
 
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+#include "lichii/tools_dialog_layout.h"
 #include "lichii/whats_new_dialog.h"
 
 namespace {
 
 constexpr auto app_icon = ":/icons/default/256x256/lichii.png";
 
-QLabel* Label(const QString& text, int size, bool bold = false) {
+QLabel* Label(const QString& text, const QFont& font, const QColor& color) {
     auto* const label = new QLabel(text);
     label->setTextFormat(Qt::PlainText);
-    QFont font = label->font();
-    font.setPixelSize(size);
-    font.setBold(bold);
     label->setFont(font);
+    Spotlight::SetTextColor(label, color);
     return label;
 }
 
@@ -46,64 +48,93 @@ QJsonDocument ReadNotes(const QString& path) {
     return QJsonDocument::fromJson(file.readAll());
 }
 
-QWidget* Highlight(const QString& icon, const QString& title, const QString& text, bool lead) {
+QString ChangeIcon(const QString& icon) {
+    static const QHash<QString, QString> phosphor{
+        {QStringLiteral("apps"), QStringLiteral("squares-four")},
+        {QStringLiteral("bug"), QStringLiteral("bug")},
+        {QStringLiteral("clock"), QStringLiteral("clock")},
+        {QStringLiteral("cpu"), QStringLiteral("cpu")},
+        {QStringLiteral("download"), QStringLiteral("download-simple")},
+        {QStringLiteral("gamepad"), QStringLiteral("game-controller")},
+        {QStringLiteral("globe"), QStringLiteral("globe")},
+        {QStringLiteral("image"), QStringLiteral("image")},
+        {QStringLiteral("layers"), QStringLiteral("stack")},
+    };
+    return phosphor.value(icon, QStringLiteral("sparkle"));
+}
+
+QWidget* Highlight(const QString& icon, const QString& title, const QString& text,
+                   const Spotlight::ToolsDialogLayout& look) {
     auto* const row = new QWidget;
-    row->setObjectName(QStringLiteral("WhatsNewItem"));
-    row->setProperty("lead", lead);
-    row->setAttribute(Qt::WA_StyledBackground);
-    row->setMinimumHeight(76);
-
+    row->setMinimumHeight(56);
     auto* const layout = new QHBoxLayout(row);
-    const int vertical_padding = lead ? 12 : 8;
-    layout->setContentsMargins(12, vertical_padding, 12, vertical_padding);
-    layout->setSpacing(13);
+    const int x = look.active ? look.Px(17, 11, 12) : 14;
+    const int y = look.active ? look.Px(12, 8, 9) : 8;
+    layout->setContentsMargins(x, y, x, y);
+    layout->setSpacing(look.active ? look.Px(15, 10, 10) : 12);
+    if (look.active) {
+        look.StyleRow(row);
+    }
 
-    auto* const badge = new QLabel;
-    badge->setObjectName(QStringLiteral("WhatsNewBadge"));
-    badge->setFixedSize(40, 40);
-    badge->setAlignment(Qt::AlignCenter);
-    QIcon glyph(QStringLiteral(":/lichii/icons/menu_%1.png").arg(icon));
-    QPixmap pixmap = glyph.pixmap(QSize(22, 22), row->devicePixelRatioF());
-    if (pixmap.isNull()) {
-        pixmap = QIcon(QStringLiteral(":/lichii/icons/menu_sparkles.png"))
-                     .pixmap(QSize(22, 22), row->devicePixelRatioF());
-    }
-    if (!pixmap.isNull() && row->palette().color(QPalette::Window).lightness() > 127) {
-        QPainter painter(&pixmap);
-        painter.setCompositionMode(QPainter::CompositionMode_SourceIn);
-        painter.fillRect(QRectF(QPointF{}, pixmap.deviceIndependentSize()),
-                         QColor{0x65, 0x65, 0x65});
-    }
-    badge->setPixmap(pixmap);
-    layout->addWidget(badge, 0, Qt::AlignTop);
+    auto* const glyph = new QLabel;
+    glyph->setObjectName(QStringLiteral("WhatsNewBadge"));
+    glyph->setStyleSheet(QStringLiteral("background: transparent;"));
+    glyph->setPixmap(Spotlight::IconPixmap(ChangeIcon(icon), look.active ? look.Px(25, 17, 18) : 22,
+                                           look.active ? Spotlight::Color::Text()
+                                                       : Spotlight::Color::Accent(),
+                                           row->devicePixelRatioF()));
+    layout->addWidget(glyph, 0, Qt::AlignVCenter);
 
     auto* const copy = new QVBoxLayout;
-    copy->setSpacing(3);
-    auto* const heading = Label(title, 17, true);
+    copy->setSpacing(2);
+    auto* const heading = Label(title, look.active ? Spotlight::Font(look.Px(21, 14, 15), 500)
+                                                  : Spotlight::Font(14, 600),
+                                Spotlight::Color::Text());
     heading->setWordWrap(true);
     copy->addWidget(heading);
-    auto* const body = Label(text, 15);
-    body->setObjectName(QStringLiteral("WhatsNewText"));
+    auto* const body = Label(text, Spotlight::Font(look.active ? look.Px(20, 14, 14) : 12, 400),
+                             look.active ? Spotlight::Color::TextSoft()
+                                         : Spotlight::Color::TextSecondary());
     body->setWordWrap(true);
     copy->addWidget(body);
-    copy->addStretch();
     layout->addLayout(copy, 1);
     return row;
 }
 
-QToolButton* NavigationButton(const QString& name, const QString& icon) {
+QWidget* Divider() {
+    auto* const holder = new QWidget;
+    auto* const layout = new QHBoxLayout(holder);
+    layout->setContentsMargins(18, 0, 18, 0);
+    auto* const line = new QWidget;
+    line->setFixedHeight(1);
+    line->setAttribute(Qt::WA_StyledBackground);
+    line->setStyleSheet(QStringLiteral("background-color: %1;")
+                            .arg(Spotlight::CssColor(Spotlight::Color::Divider())));
+    layout->addWidget(line);
+    return holder;
+}
+
+QToolButton* NavigationButton(const QString& name, const QString& icon, bool filled) {
     auto* const button = new QToolButton;
     button->setAccessibleName(name);
     button->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-    button->setAutoRaise(true);
     button->setFocusPolicy(Qt::StrongFocus);
-    button->setIcon(QIcon(icon));
-    button->setIconSize(QSize(16, 16));
-    button->setMinimumHeight(30);
-    QFont font = button->font();
-    font.setPixelSize(14);
-    font.setBold(true);
-    button->setFont(font);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setIcon(Spotlight::Icon(icon, Spotlight::Color::Text(), 15));
+    button->setIconSize(QSize(15, 15));
+    button->setFixedHeight(34);
+    button->setFont(Spotlight::Font(12, 600));
+    using namespace Spotlight::Color;
+    const QColor clear = Qt::transparent;
+    button->setStyleSheet(
+        QStringLiteral("QToolButton { background-color: %1; border: 1px solid transparent; "
+                       "border-radius: 17px; padding: 0 13px; color: %3; }"
+                       "QToolButton:hover { background-color: %4; }"
+                       "QToolButton:disabled { background-color: %2; color: %5; }"
+                       "QToolButton[keyboardFocus=\"true\"] { border-color: %3; }")
+            .arg(Spotlight::CssColor(filled ? Fill() : clear),
+                 Spotlight::CssColor(filled ? Field() : clear), Spotlight::CssColor(Text()),
+                 Spotlight::CssColor(Ink(0x1f, 0x25)), Spotlight::CssColor(Ink(0x59, 0x70))));
     return button;
 }
 
@@ -179,17 +210,23 @@ QList<WhatsNewDialog::Release> WhatsNewDialog::LoadReleases(quint32 build, QDate
 }
 
 WhatsNewDialog::WhatsNewDialog(quint32 build, QDate build_date, bool include_pending,
-                               QWidget* parent)
-    : QDialog(parent), releases(LoadReleases(build, build_date, include_pending)) {
+                               QWidget* parent, QString build_label)
+    : Spotlight::Dialog(parent), releases(LoadReleases(build, build_date, include_pending)),
+      current_label(build && releases.first().build == build ? std::move(build_label) : QString{}) {
     setObjectName(QStringLiteral("WhatsNewDialog"));
-    setWindowTitle(tr("What's new in Lichii"));
+    const Spotlight::ToolsDialogLayout look(this);
+    setWindowTitle(look.active ? tr("What's new") : tr("What's new in Lichii"));
+    SetIcon(look.active ? u"star" : u"newspaper", Spotlight::Color::Accent());
+    if (look.active) {
+        SetCardWidth(look.CardWidth(700, 1100, 700));
+        setWindowModality(Qt::WindowModal);
+    }
     const QIcon icon(QString::fromLatin1(app_icon));
     setWindowIcon(icon);
-    resize(600, 740);
 
     auto* const root = new QVBoxLayout(this);
     root->setContentsMargins(0, 0, 0, 0);
-    root->setSpacing(0);
+    root->setSpacing(20);
 
     scroll = new QScrollArea;
     scroll->setFrameShape(QFrame::NoFrame);
@@ -197,99 +234,121 @@ WhatsNewDialog::WhatsNewDialog(quint32 build, QDate build_date, bool include_pen
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     auto* const content = new QWidget;
     auto* const content_layout = new QVBoxLayout(content);
-    content_layout->setContentsMargins(18, 32, 18, 20);
-    content_layout->setSpacing(0);
+    content_layout->setContentsMargins(0, 0, 0, 0);
+    content_layout->setSpacing(14);
     scroll->setWidget(content);
     root->addWidget(scroll, 1);
 
-    auto* const header = new QVBoxLayout;
-    header->setContentsMargins(12, 0, 12, 20);
-    header->setSpacing(8);
+    if (look.active) {
+        scroll->viewport()->setAutoFillBackground(false);
+        content->setAutoFillBackground(false);
+    } else {
+        auto* const release_line = new QHBoxLayout;
+        release_line->setSpacing(10);
+        auto* const logo = new QLabel;
+        logo->setPixmap(icon.pixmap(QSize(38, 38), devicePixelRatioF()));
+        release_line->addWidget(logo);
+        metadata = Label({}, Spotlight::Font(13, 600), Spotlight::Color::TextSecondary());
+        metadata->setObjectName(QStringLiteral("WhatsNewMetadata"));
+        metadata->setWordWrap(true);
+        release_line->addWidget(metadata, 1);
+        content_layout->addLayout(release_line);
+        content_layout->addWidget(
+            Label(tr("What's new"), Spotlight::DisplayFont(42), Spotlight::Color::Text()));
+    }
 
-    auto* const intro = new QHBoxLayout;
-    intro->setSpacing(12);
-    auto* const labels = new QVBoxLayout;
-    labels->setSpacing(7);
-    auto* const release_line = new QHBoxLayout;
-    release_line->setSpacing(6);
-    auto* const logo = new QLabel;
-    logo->setPixmap(icon.pixmap(QSize(19, 19), devicePixelRatioF()));
-    release_line->addWidget(logo, 0, Qt::AlignTop);
-    metadata = Label({}, 14, true);
-    metadata->setObjectName(QStringLiteral("WhatsNewMetadata"));
-    metadata->setWordWrap(true);
-    release_line->addWidget(metadata, 1);
-    labels->addLayout(release_line);
-    auto* const title = Label(tr("What's new"), 48, true);
-    title->setWordWrap(true);
-    labels->addWidget(title);
-    intro->addLayout(labels, 1);
-    auto* const wordmark = new QLabel;
-    wordmark->setPixmap(QIcon(QStringLiteral(":/img/lichii_wordmark.png"))
-                            .pixmap(QSize(84, 36), devicePixelRatioF()));
-    intro->addWidget(wordmark, 0, Qt::AlignTop);
-    header->addLayout(intro);
-
-    summary = Label({}, 16);
-    summary->setObjectName(QStringLiteral("WhatsNewText"));
+    summary = Label({}, Spotlight::Font(13, 400), Spotlight::Color::TextSecondary());
     summary->setWordWrap(true);
-    header->addWidget(summary);
-    content_layout->addLayout(header);
+    content_layout->addWidget(summary);
 
-    highlights = new QVBoxLayout;
-    highlights->setSpacing(4);
-    content_layout->addLayout(highlights);
+    highlight_card = new QWidget;
+    highlight_card->setObjectName(QStringLiteral("highlightCard"));
+    highlight_card->setAttribute(Qt::WA_StyledBackground);
+    highlights = new QVBoxLayout(highlight_card);
+    highlights->setContentsMargins(0, 0, 0, 0);
+    if (look.active) {
+        highlights->setSpacing(look.Px(7, 5, 5));
+    } else {
+        highlight_card->setStyleSheet(
+            QStringLiteral("#highlightCard { background-color: %1; border: 1px solid %2; "
+                           "border-radius: 18px; }")
+                .arg(Spotlight::CssColor(Spotlight::Color::FillFaint()),
+                     Spotlight::CssColor(Spotlight::Color::StrokeSubtle())));
+        highlights->setSpacing(0);
+    }
+    content_layout->addWidget(highlight_card);
     content_layout->addStretch(1);
 
-    auto* const footer = new QWidget;
-    footer->setObjectName(QStringLiteral("WhatsNewFooter"));
-    footer->setAttribute(Qt::WA_StyledBackground);
-    auto* const controls = new QVBoxLayout(footer);
-    controls->setContentsMargins(30, 14, 30, 16);
-    controls->setSpacing(8);
+    auto* const controls = new QVBoxLayout;
+    controls->setContentsMargins(0, 6, 0, 0);
+    controls->setSpacing(12);
     auto* const got_it = new QPushButton(tr("Got it"));
     got_it->setObjectName(QStringLiteral("WhatsNewDone"));
-    QFont button_font = got_it->font();
-    button_font.setPixelSize(15);
-    got_it->setFont(button_font);
-    got_it->setFixedHeight(44);
     got_it->setDefault(true);
     connect(got_it, &QPushButton::clicked, this, &QDialog::accept);
-    controls->addWidget(got_it);
+    if (!look.active) {
+        got_it->setFixedHeight(40);
+        got_it->setStyleSheet(QStringLiteral("font-size: 14px; font-weight: 600; "
+                                             "min-height: 40px; border-radius: 20px;"));
+        controls->addWidget(got_it);
+    }
 
     auto* const history = new QGridLayout;
     history->setContentsMargins(0, 0, 0, 0);
-    history->setHorizontalSpacing(4);
-    for (int i = 0; i < 3; ++i) {
-        history->setColumnStretch(i, 1);
+    history->setHorizontalSpacing(7);
+    if (look.active) {
+        history->setColumnStretch(3, 1);
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            history->setColumnStretch(i, 1);
+        }
     }
-    previous =
-        NavigationButton(tr("Previous release"), QStringLiteral(":/lichii/icons/chevron_left.png"));
+    previous = NavigationButton(tr("Previous release"), QStringLiteral("caret-left"), true);
     previous->setObjectName(QStringLiteral("WhatsNewPrevious"));
     connect(previous, &QToolButton::clicked, this, [this] { ShowRelease(current_index + 1); });
     history->addWidget(previous, 0, 0, Qt::AlignLeading);
 
     auto* const archive = NavigationButton(tr("All releases on GitHub"),
-                                           QStringLiteral(":/lichii/icons/menu_link.png"));
+                                           QStringLiteral("arrow-square-out"), false);
     archive->setObjectName(QStringLiteral("WhatsNewArchive"));
     archive->setText(tr("All releases"));
-    archive->setLayoutDirection(layoutDirection() == Qt::LeftToRight ? Qt::RightToLeft
-                                                                     : Qt::LeftToRight);
     connect(archive, &QToolButton::clicked, this, [] {
         QDesktopServices::openUrl(
             QUrl(QStringLiteral("https://github.com/zortos293/Lichii/releases")));
     });
     history->addWidget(archive, 0, 1, Qt::AlignHCenter);
 
-    next = NavigationButton(tr("Next release"), QStringLiteral(":/lichii/icons/chevron_right.png"));
+    next = NavigationButton(tr("Next release"), QStringLiteral("caret-right"), true);
     next->setObjectName(QStringLiteral("WhatsNewNext"));
     next->setText(tr("Next"));
-    next->setLayoutDirection(archive->layoutDirection());
     connect(next, &QToolButton::clicked, this, [this] { ShowRelease(current_index - 1); });
-    history->addWidget(next, 0, 2,
+    history->addWidget(next, look.phone ? 1 : 0, look.phone ? 0 : 2,
                        (isRightToLeft() ? Qt::AlignLeft : Qt::AlignRight) | Qt::AlignAbsolute);
     controls->addLayout(history);
-    root->addWidget(footer);
+    root->addLayout(controls);
+    if (look.active) {
+        auto* buttons = new QDialogButtonBox;
+        buttons->addButton(got_it, QDialogButtonBox::AcceptRole);
+        root->addWidget(buttons);
+        const int height = look.Px(54, 36, 40);
+        const int glyph = look.Px(22, 15, 16);
+        for (auto* button : {previous, archive, next}) {
+            button->setFixedHeight(height);
+            button->setIconSize({glyph, glyph});
+            button->setFont(Spotlight::Font(look.Px(21, 14, 15), 600));
+            button->setStyleSheet(
+                QStringLiteral("QToolButton {border-radius:%1px; background:%2; color:%3;"
+                               "border:1px solid %4; padding:0 %5px;}"
+                               "QToolButton:hover {background:%6;}"
+                               "QToolButton:focus {border:2px solid %3;}")
+                    .arg(height / 2)
+                    .arg(Spotlight::CssColor(Spotlight::Color::Control()),
+                         Spotlight::CssColor(Spotlight::Color::Text()),
+                         Spotlight::CssColor(Spotlight::Color::Stroke()))
+                    .arg(look.Px(22, 14, 10))
+                    .arg(Spotlight::CssColor(Spotlight::Color::ControlHover())));
+        }
+    }
 
     ShowRelease(0);
     got_it->setFocus();
@@ -300,16 +359,25 @@ void WhatsNewDialog::ShowRelease(qsizetype index) {
         return;
     }
     current_index = index;
+    const Spotlight::ToolsDialogLayout look(this);
     const auto& release = releases[index];
-    const auto build = release.build ? tr("Lichii build %1").arg(release.build) : tr("Lichii");
-    metadata->setText(
+    const auto build = index == 0 && !current_label.isEmpty() ? current_label
+                       : release.build ? tr("Lichii build %1").arg(release.build)
+                                       : tr("Lichii");
+    const auto release_label =
         release.preview ? tr("Coming in the next release (preview)")
         : release.date.isValid()
             ? tr("%1 · %2").arg(build,
                                 locale().toString(release.date, QStringLiteral("MMM d, yyyy")))
-            : build);
+            : build;
     summary->setText(release.changes.isEmpty() ? tr("No release highlights were bundled.")
                                                : release.summary);
+    if (metadata) {
+        metadata->setText(release_label);
+    } else {
+        SetSubtitle(release_label);
+        summary->setVisible(release.changes.isEmpty());
+    }
 
     while (auto* const item = highlights->takeAt(0)) {
         delete item->widget();
@@ -317,11 +385,27 @@ void WhatsNewDialog::ShowRelease(qsizetype index) {
     }
     for (qsizetype i = 0; i < release.changes.size(); ++i) {
         const auto& change = release.changes[i];
-        highlights->addWidget(Highlight(change.icon, change.title, change.body, i == 0));
+        if (i > 0 && !look.active) {
+            highlights->addWidget(Divider());
+        }
+        highlights->addWidget(Highlight(change.icon, change.title, change.body, look));
     }
+    highlight_card->setHidden(release.changes.isEmpty());
     scroll->verticalScrollBar()->setValue(0);
     previous->setEnabled(index + 1 < releases.size());
     previous->setText(previous->isEnabled() ? tr("Build %1").arg(releases[index + 1].build)
                                             : tr("Previous"));
     next->setEnabled(index > 0);
+    if (look.active) {
+        previous->setVisible(previous->isEnabled());
+        next->setVisible(next->isEnabled());
+        if (!previous->isEnabled() && !next->isEnabled()) {
+            return;
+        }
+        if (index > 0 && !previous->isEnabled()) {
+            next->setFocus();
+        } else if (index == 0) {
+            previous->setFocus();
+        }
+    }
 }

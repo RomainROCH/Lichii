@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -14,11 +15,13 @@
 #include <utility>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include <spirv/unified1/GLSL.std.450.h>
 #define SPV_ENABLE_UTILITY_CODE
 #include <spirv/unified1/spirv.hpp11>
 
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/frontend/ir/ir_emitter.h"
+#include "video_core/renderer_vulkan/mesh_fallback.h"
 #include "video_core/renderer_vulkan/mesh_fallback_limits.h"
 
 namespace {
@@ -138,12 +141,13 @@ Profile MakeProfile() {
 std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
                              Profile profile = MakeProfile(), bool lane_id = false,
                              bool culled = false, const MeshInfo& mesh = TriangleMesh(),
-                             u32 task_payload_stride = 0) {
+                             u32 task_payload_stride = 0, u32 shared_memory_size = 0) {
     ObjectPool<IR::Inst> pool;
     IR::Block block{pool};
     IR::Program program;
     program.stage = stage;
     program.workgroup_size = {32, 1, 1};
+    program.shared_memory_size = shared_memory_size;
     program.blocks = {&block};
     program.post_order_blocks = {&block};
     program.syntax_list = {{{.block = &block}, IR::AbstractSyntaxNode::Type::Block},
@@ -189,6 +193,36 @@ std::vector<u32> EmitProgram(Stage stage, bool as_compute, bool with_task,
     return SPIRV::EmitSPIRV(profile, runtime_info, program, bindings);
 }
 
+struct WorkgroupVariables {
+    std::size_t block{};
+    std::size_t plain{};
+};
+
+/// How many Workgroup variables point to a struct decorated with Block, and how many do not
+WorkgroupVariables CountWorkgroupVariables(const std::vector<u32>& code) {
+    const std::vector<Instruction> instructions{Instructions(code)};
+    std::unordered_set<u32> blocks;
+    std::unordered_map<u32, u32> workgroup_pointees;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpDecorate &&
+            inst.operands[1] == static_cast<u32>(spv::Decoration::Block)) {
+            blocks.insert(inst.operands[0]);
+        } else if (inst.op == spv::Op::OpTypePointer &&
+                   inst.operands[1] == static_cast<u32>(spv::StorageClass::Workgroup)) {
+            workgroup_pointees.emplace(inst.operands[0], inst.operands[2]);
+        }
+    }
+    WorkgroupVariables result;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpVariable &&
+            inst.operands[2] == static_cast<u32>(spv::StorageClass::Workgroup)) {
+            ++(blocks.contains(workgroup_pointees.at(inst.operands[0])) ? result.block
+                                                                        : result.plain);
+        }
+    }
+    return result;
+}
+
 void RequireNoMeshShading(const std::vector<u32>& code) {
     REQUIRE(Model(code) == spv::ExecutionModel::GLCompute);
     REQUIRE_FALSE(HasCapability(code, spv::Capability::MeshShadingEXT));
@@ -210,6 +244,23 @@ TEST_CASE("Mesh fallback leaves native task and mesh programs as mesh shaders",
     Dump(task, "native-task");
     REQUIRE(Model(task) == spv::ExecutionModel::TaskEXT);
     REQUIRE(UsesStorageClass(task, spv::StorageClass::TaskPayloadWorkgroupEXT));
+}
+
+TEST_CASE("Native task programs bound their mesh workgroup count",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    const std::vector<u32> task{EmitProgram(Stage::Task, false, false)};
+    const auto instructions{Instructions(task)};
+    const auto emit{std::ranges::find(instructions, spv::Op::OpEmitMeshTasksEXT, &Instruction::op)};
+    REQUIRE(emit != instructions.end());
+    const auto clamp{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpExtInst && inst.operands[1] == emit->operands[0] &&
+               inst.operands[3] == GLSLstd450UMin;
+    })};
+    REQUIRE(clamp != instructions.end());
+    REQUIRE(std::ranges::any_of(instructions, [&](const Instruction& inst) {
+        return inst.op == spv::Op::OpConstant && inst.operands[1] == clamp->operands[5] &&
+               inst.operands[2] == 65535;
+    }));
 }
 
 TEST_CASE("Native task programs zero the mesh workgroup count before the guest runs",
@@ -332,6 +383,25 @@ bool HasBuiltIn(const std::vector<u32>& code, spv::BuiltIn builtin) {
 }
 } // Anonymous namespace
 
+TEST_CASE("Native point, line and triangle programs can cull out-of-range primitives",
+          "[video_core][spirv][mesh_fallback][native_mesh_bounds]") {
+    for (const u32 topology : {0U, 1U, 4U}) {
+        MeshInfo mesh{TriangleMesh()};
+        mesh.topology = topology;
+        const auto code{EmitProgram(Stage::Mesh, false, false, MakeProfile(), false, false, mesh)};
+        Dump(code, "native-mesh-topology-" + std::to_string(topology));
+        REQUIRE(HasBuiltIn(code, spv::BuiltIn::CullPrimitiveEXT));
+        const auto instructions{Instructions(code)};
+        const auto outputs{std::ranges::find(instructions, spv::Op::OpSetMeshOutputsEXT,
+                                             &Instruction::op)};
+        REQUIRE(outputs != instructions.end());
+        CHECK(std::ranges::count_if(instructions, [&](const Instruction& inst) {
+                  return inst.op == spv::Op::OpUGreaterThanEqual &&
+                         inst.operands[3] == outputs->operands[0];
+              }) == mesh.PrimitiveVertices());
+    }
+}
+
 TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
           "[video_core][spirv][mesh_fallback]") {
     MeshInfo mesh{TriangleMesh()};
@@ -344,12 +414,13 @@ TEST_CASE("Mesh fallback blocks hold one index per point and two per line",
     REQUIRE(SPIRV::MeshEmulationBlockWords(mesh) == vertex_words + 8);
 }
 
-TEST_CASE("Mesh fallback vertex shader gives points a size and culls unused points and lines",
+TEST_CASE("Mesh fallback vertex shader gives points a size and clips unused primitives",
           "[video_core][spirv][mesh_fallback]") {
     MeshInfo mesh{TriangleMesh()};
-    REQUIRE_FALSE(HasBuiltIn(
-        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false),
-        spv::BuiltIn::PointSize));
+    const auto triangles{
+        SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
+    REQUIRE_FALSE(HasBuiltIn(triangles, spv::BuiltIn::PointSize));
+    REQUIRE(HasBuiltIn(triangles, spv::BuiltIn::ClipDistance));
     mesh.topology = 1;
     const std::vector<u32> lines{
         SPIRV::EmitMeshEmulationVertex(MakeProfile(), mesh, OUTPUT_BINDING, ~0U, false)};
@@ -398,6 +469,27 @@ TEST_CASE("Mesh fallback reserves auxiliary storage buffers in the descriptor se
     // No limit is represented by zero. Reject huge inputs without addition overflow.
     REQUIRE(FitsStorageBufferSetLimit(200, 4, 0));
     REQUIRE_FALSE(FitsStorageBufferSetLimit((std::numeric_limits<size_t>::max)(), 4, 8));
+}
+
+TEST_CASE("Mesh fallback draws past the buffer limits are known before they are sent",
+          "[video_core][mesh_fallback]") {
+    using Vulkan::PlanMeshFallback;
+
+    // Mesh only: split into chunks, whatever the arguments would take.
+    constexpr auto mesh = PlanMeshFallback(1000, false, 100, 40, 64, 25);
+    STATIC_REQUIRE(mesh.has_value());
+    STATIC_REQUIRE(mesh->groups_per_chunk == 10);
+    STATIC_REQUIRE(PlanMeshFallback(39, false, 4, 40, 4, 100).has_value());
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(1000, false, 1001, 40, 64, 1).has_value());
+
+    // With tasks every chunk has arguments of its own: 3 chunks, 2 * 64 + 40 bytes.
+    constexpr auto task = PlanMeshFallback(1000, true, 100, 40, 64, 25);
+    STATIC_REQUIRE(task.has_value());
+    STATIC_REQUIRE(task->args_stride == 64);
+    STATIC_REQUIRE(task->args_size == 168);
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(39, true, 4, 40, 4, 1).has_value());
+    STATIC_REQUIRE(PlanMeshFallback(1000, true, 1000, 40, 64, 16).has_value());
+    STATIC_REQUIRE_FALSE(PlanMeshFallback(1000, true, 1000, 40, 64, 17).has_value());
 }
 
 namespace {
@@ -552,17 +644,37 @@ struct PrologueScan {
 };
 
 PrologueScan ScanPrologue(const std::vector<u32>& code) {
+    const auto instructions{Instructions(code)};
+    const auto entry_point{
+        std::ranges::find(instructions, spv::Op::OpEntryPoint, &Instruction::op)};
+    REQUIRE(entry_point != instructions.end());
+    const auto function = [&](u32 id) {
+        const auto it{std::ranges::find_if(instructions, [&](const Instruction& inst) {
+            return inst.op == spv::Op::OpFunction && inst.operands[1] == id;
+        })};
+        REQUIRE(it != instructions.end());
+        return it;
+    };
+    auto prologue{function(entry_point->operands[1])};
+    if (entry_point->operands[0] == static_cast<u32>(spv::ExecutionModel::GLCompute)) {
+        REQUIRE((instructions.end() - prologue) > 2);
+        const auto& call{prologue[2]};
+        REQUIRE(call.op == spv::Op::OpFunctionCall);
+        prologue = function(call.operands[2]);
+    }
+
     PrologueScan scan;
-    for (const Instruction& inst : Instructions(code)) {
-        if (scan.barrier_seen) {
-            break;
+    for (const Instruction& inst : instructions) {
+        if (inst.op == spv::Op::OpConstant) {
+            scan.constants[inst.operands[1]] = inst.operands[2];
         }
+    }
+    for (auto it{prologue + 1};
+         it != instructions.end() && it->op != spv::Op::OpFunctionEnd && !scan.barrier_seen; ++it) {
+        const auto& inst{*it};
         switch (inst.op) {
         case spv::Op::OpControlBarrier:
             scan.barrier_seen = true;
-            break;
-        case spv::Op::OpConstant:
-            scan.constants[inst.operands[1]] = inst.operands[2];
             break;
         case spv::Op::OpAccessChain:
             if (inst.operands.size() == 4) {
@@ -692,4 +804,96 @@ TEST_CASE("Mesh fallback zeroes the payload region when no task fills it",
             REQUIRE(IsConstant(scan, store.value, 0));
         }
     }
+}
+
+TEST_CASE("Mesh fallback initialization preserves entry-block phi predecessors",
+          "[video_core][spirv][mesh_fallback]") {
+    using NodeType = IR::AbstractSyntaxNode::Type;
+    ObjectPool<IR::Inst> pool;
+    IR::Block entry{pool}, body{pool}, merge{pool};
+    IR::IREmitter start{entry}, end{merge};
+    entry.AddBranch(&body);
+    entry.AddBranch(&merge);
+    body.AddBranch(&merge);
+    start.Prologue();
+    const auto pred{start.IEqual(start.LocalInvocationIdX(), start.Imm32(0))};
+    merge.AppendNewInst(IR::Opcode::Phi, {});
+    auto& phi{merge.back()};
+    phi.SetFlags(IR::Type::U32);
+    phi.AddPhiOperand(&entry, start.Imm32(0U));
+    phi.AddPhiOperand(&body, start.Imm32(1U));
+    end.IsbeWriteMapU32(end.Imm32(3), IR::U32{IR::Value{&phi}});
+    end.Epilogue();
+
+    IR::Program program;
+    program.stage = Stage::Mesh;
+    program.workgroup_size = {32, 1, 1};
+    program.blocks = {&entry, &body, &merge};
+    program.post_order_blocks = {&merge, &body, &entry};
+    program.syntax_list = {
+        {{.block = &entry}, NodeType::Block}, {{.if_node{pred, &body, &merge}}, NodeType::If},
+        {{.block = &body}, NodeType::Block},  {{.end_if{&merge}}, NodeType::EndIf},
+        {{.block = &merge}, NodeType::Block}, {{}, NodeType::Return},
+    };
+    program.mesh = TriangleMesh();
+    program.info.is_mesh = true;
+    program.info.uses_workgroup_id = true;
+    program.info.uses_local_invocation_id = true;
+    RuntimeInfo runtime;
+    runtime.mesh_as_compute = true;
+    runtime.mesh_output_binding = OUTPUT_BINDING;
+    Backend::Bindings bindings;
+    const auto code{SPIRV::EmitSPIRV(MakeProfile(), runtime, program, bindings)};
+    Dump(code, "prologue-mesh-phi");
+
+    const u32 entry_id{entry.Definition<u32>()};
+    const u32 merge_id{merge.Definition<u32>()};
+    u32 label{};
+    bool entry_branches_to_merge{};
+    bool phi_uses_entry{};
+    for (const auto& inst : Instructions(code)) {
+        if (inst.op == spv::Op::OpLabel) {
+            label = inst.operands[0];
+        } else if (inst.op == spv::Op::OpBranchConditional && label == entry_id) {
+            entry_branches_to_merge = inst.operands[2] == merge_id;
+        } else if (inst.op == spv::Op::OpPhi && label == merge_id) {
+            REQUIRE(inst.operands.size() == 6);
+            phi_uses_entry = inst.operands[3] == entry_id || inst.operands[5] == entry_id;
+        }
+    }
+    CHECK(entry_branches_to_merge);
+    CHECK(phi_uses_entry);
+}
+
+TEST_CASE("Mesh stages with shared memory keep every Workgroup variable plain or every one a Block",
+          "[video_core][spirv][mesh_fallback][mesh_workgroup_block]") {
+    // With WorkgroupMemoryExplicitLayoutKHR, every Workgroup variable must point to a Block struct,
+    // or none may. Mesh programs keep their output regions in plain Workgroup arrays, natively and
+    // as compute, and a task program run as compute keeps its payload in one; their 64 bytes of
+    // shared memory must stay plain too.
+    Profile profile{MakeProfile()};
+    profile.support_explicit_workgroup_layout = true;
+    const std::vector<std::pair<Stage, bool>> programs{
+        {Stage::Mesh, false}, {Stage::Mesh, true}, {Stage::Task, true}};
+    for (const auto& [stage, as_compute] : programs) {
+        CAPTURE(static_cast<u32>(stage), as_compute);
+        const std::vector<u32> code{EmitProgram(stage, as_compute, as_compute, profile, false,
+                                                false, TriangleMesh(), 0, 64)};
+        const WorkgroupVariables variables{CountWorkgroupVariables(code)};
+        const bool explicit_layout{
+            HasCapability(code, spv::Capability::WorkgroupMemoryExplicitLayoutKHR)};
+        CAPTURE(explicit_layout, variables.block, variables.plain);
+        REQUIRE(variables.block + variables.plain > 1);
+        if (explicit_layout) {
+            CHECK((variables.block == 0 || variables.plain == 0));
+        }
+    }
+    // A native task program has no plain Workgroup variable (its payload is in
+    // TaskPayloadWorkgroupEXT) and keeps the explicit layout.
+    const std::vector<u32> task{
+        EmitProgram(Stage::Task, false, false, profile, false, false, TriangleMesh(), 0, 64)};
+    const WorkgroupVariables variables{CountWorkgroupVariables(task)};
+    CHECK(HasCapability(task, spv::Capability::WorkgroupMemoryExplicitLayoutKHR));
+    CHECK(variables.block > 0);
+    CHECK(variables.plain == 0);
 }

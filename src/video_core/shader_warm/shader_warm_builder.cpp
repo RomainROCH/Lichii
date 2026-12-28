@@ -127,7 +127,7 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
         if (const auto base = game.nup->FindBasePackage()) {
             packages.push_back(*base);
         }
-        if (const auto update = game.nup->FindBestUpdatePackage()) {
+        if (const auto update = game.nup->FindEnabledUpdatePackage()) {
             packages.push_back(*update);
         }
         std::sort(packages.begin(), packages.end());
@@ -605,8 +605,10 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     if (const auto error = OpenGame(system, game_path, game, steps)) {
         return fail(*error);
     }
-    const bool loose_exefs =
-        game.loader && game.loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory;
+    // A header probe opens a loose file or decodes a NUP member, so those only probe PDAT paths.
+    const bool probe_pdat_paths_only =
+        game.nup != nullptr ||
+        (game.loader && game.loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory);
 
     // Archive list, in the offline pipeline's order: every shader archive of each package, then
     // each package's effects, sorted by path inside a package (see ClassifyGameFile).
@@ -640,7 +642,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             case GameFileKind::Other: {
                 const auto size = file.file->GetSize();
                 if (IsFramePack({}, file.path, size) ||
-                    (size >= 4 && (!loose_exefs || IsPdatPackPath(file.path)) &&
+                    (size >= 4 && (!probe_pdat_paths_only || IsPdatPackPath(file.path)) &&
                      IsFramePack(file.file->ReadBytes(4, 0), file.path, size))) {
                     packs.push_back(file);
                 }

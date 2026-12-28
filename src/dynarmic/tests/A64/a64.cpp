@@ -6,7 +6,10 @@
  * SPDX-License-Identifier: 0BSD
  */
 
+#include <bit>
+
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <oaknut/oaknut.hpp>
 
 #include "dynarmic/tests/A64/testenv.h"
@@ -39,6 +42,51 @@ TEST_CASE("A64: ADD", "[a64]") {
     REQUIRE(jit.GetRegister(1) == 1);
     REQUIRE(jit.GetRegister(2) == 2);
     REQUIRE(jit.GetPC() == 4);
+}
+
+TEST_CASE("A64: ADC and SBC keep the carry when constants cancel", "[a64][jit-carry]") {
+    A64TestEnv env;
+    A64::UserConfig config{};
+    config.callbacks = &env;
+    A64::Jit jit{config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    const auto emit = [&]<typename Reg>(Reg input) {
+        code.ADD(Reg{4}, input, 1);
+        code.MOVN(Reg{5}, 0);
+        code.CMP(Reg{1}, Reg{2});
+        code.ADC(Reg{3}, Reg{4}, Reg{5});
+        code.ADCS(Reg{6}, Reg{4}, Reg{5});
+        code.MRS(X7, oaknut::SystemReg::NZCV);
+
+        code.SUB(Reg{4}, input, 1);
+        code.CMP(Reg{1}, Reg{2});
+        code.SBC(Reg{8}, Reg{4}, Reg{5});
+        code.SBCS(Reg{9}, Reg{4}, Reg{5});
+    };
+    const bool wide = GENERATE(false, true);
+    if (wide) {
+        emit(X0);
+    } else {
+        emit(W0);
+    }
+
+    for (const u64 carry : {0u, 1u}) {
+        CAPTURE(wide, carry);
+        jit.SetPC(0);
+        jit.SetRegister(0, wide ? 42 : 0xFFFF'FFFF'0000'002A);
+        jit.SetRegister(1, carry);
+        jit.SetRegister(2, 1);
+        env.ticks_left = env.code_mem.size();
+        CheckedRun([&]() { jit.Run(); });
+
+        CHECK(jit.GetRegister(3) == 42 + carry);
+        CHECK(jit.GetRegister(6) == 42 + carry);
+        CHECK(jit.GetRegister(7) == 0x20000000);
+        CHECK(jit.GetRegister(8) == 41 + carry);
+        CHECK(jit.GetRegister(9) == 41 + carry);
+        CHECK((jit.GetPstate() & 0xF0000000) == 0);
+    }
 }
 
 TEST_CASE("A64: ADD{V,P}", "[a64]") {
@@ -1257,6 +1305,22 @@ TEST_CASE("A64: CNTPCT_EL0", "[a64]") {
     REQUIRE(jit.GetRegister(3) == 7);
 }
 
+TEST_CASE("A64: CNTVCT_EL0", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.MRS(X1, oaknut::SystemReg::CNTPCT_EL0);
+    code.MRS(X2, oaknut::SystemReg::CNTVCT_EL0);
+
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.GetRegister(2) == jit.GetRegister(1) + 1);
+}
+
 TEST_CASE("A64: FNMSUB 1", "[a64]") {
     A64TestEnv env;
     A64::UserConfig jit_user_config{};
@@ -1812,6 +1876,25 @@ TEST_CASE("A64: SDIV maximally", "[a64]") {
     REQUIRE(jit.GetRegister(2) == 0x8000000000000000);
     REQUIRE(jit.GetRegister(5) == 0x80000000);
     REQUIRE(jit.GetPC() == 8);
+}
+
+TEST_CASE("A64: SDIV W by zero", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.SDIV(W2, W1, W0);
+
+    jit.SetRegister(0, 0x100000000);
+    jit.SetRegister(1, 0xffffffef);
+    jit.SetRegister(2, 0xffffffffffffffff);
+
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    REQUIRE(jit.GetRegister(2) == 0);
 }
 
 TEST_CASE("A64: SDIV maximally (Immediate)", "[a64]") {
@@ -2855,4 +2938,23 @@ TEST_CASE("A64: Rounding", "[a64]") {
     CHECK(jit.GetVector(4) == Vector{0x4000000040000000, 0x4000000040000000});
     CHECK(jit.GetVector(5) == Vector{0x4000000040000000, 0x4000000040000000});
     CHECK(jit.GetVector(6) == Vector{0x4000000040000000, 0x4000000040000000});
+}
+
+TEST_CASE("A64: Scalar rounding mode and exact flag", "[a64]") {
+    A64TestEnv env;
+    A64::UserConfig jit_user_config{};
+    jit_user_config.callbacks = &env;
+    A64::Jit jit{jit_user_config};
+
+    oaknut::VectorCodeGenerator code{env.code_mem, nullptr};
+    code.FRINTA(S1, S0);
+    code.FRINTX(S2, S0);
+
+    jit.SetVector(0, {std::bit_cast<u32>(2.5f), 0});
+    env.ticks_left = env.code_mem.size();
+    CheckedRun([&]() { jit.Run(); });
+
+    CHECK(jit.GetVector(1) == Vector{std::bit_cast<u32>(3.0f), 0});
+    CHECK(jit.GetVector(2) == Vector{std::bit_cast<u32>(2.0f), 0});
+    CHECK(FP::FPSR{jit.GetFpsr()}.IXC());
 }

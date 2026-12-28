@@ -9,10 +9,12 @@
 #include <set>
 #include <thread>
 #include "common/assert.h"
+#include "common/logging.h"
 #include "common/polyfill_thread.h"
 #include "common/socket_types.h"
-#include "enet/enet.h"
 #include "network/packet.h"
+#include "network/room.h"
+#include "network/room_enet.h"
 #include "network/room_member.h"
 
 namespace Network {
@@ -184,7 +186,7 @@ void RoomMember::RoomMemberImpl::StartLoop() {
         std::lock_guard lock{enet_identity_mutex};
         generation = enet_generation;
     }
-    loop_thread.emplace([&, generation](std::stop_token stoken) {
+    loop_thread.emplace([&, generation] {
         // Receive packets while the connection is open
         while (IsConnected()) {
             std::lock_guard lock(network_mutex);
@@ -192,6 +194,11 @@ void RoomMember::RoomMemberImpl::StartLoop() {
             if (enet_host_service(client, &event, 5) > 0) {
                 switch (event.type) {
                 case ENET_EVENT_TYPE_RECEIVE:
+                    // ENet delivers packets without data, which have no message id
+                    if (event.packet->dataLength == 0) {
+                        enet_packet_destroy(event.packet);
+                        break;
+                    }
                     switch (event.packet->data[0]) {
                     case IdProxyPacket:
                         HandleProxyPackets(&event);
@@ -338,6 +345,12 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
 
     u32 num_members;
     packet.Read(num_members);
+    if (num_members > MaxConcurrentConnections) {
+        // A room holds at most MaxConcurrentConnections members. A host claiming more would have
+        // the client allocate on its word alone.
+        LOG_ERROR(Network, "Room information packet claims {} members; dropping it", num_members);
+        return;
+    }
     std::unique_lock members_lock{member_information_mutex};
     member_information.resize(num_members);
 
@@ -645,7 +658,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     }
 
     if (!room_member_impl->client) {
-        room_member_impl->client = enet_host_create(nullptr, 1, NumChannels, 0, 0);
+        room_member_impl->client = CreateRoomHost(nullptr, 1);
         ASSERT_MSG(room_member_impl->client != nullptr, "Could not create client");
     }
 
@@ -655,7 +668,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     enet_address_set_host(&address, server_addr);
     address.port = server_port;
     room_member_impl->server =
-        enet_host_connect(room_member_impl->client, &address, NumChannels, 0);
+        enet_host_connect(room_member_impl->client, &address, RoomChannelCount, 0);
 
     if (!room_member_impl->server) {
         room_member_impl->SetState(State::Idle);
@@ -666,6 +679,7 @@ void RoomMember::Join(const std::string& nick, const char* server_addr, u16 serv
     ENetEvent event{};
     int net = enet_host_service(room_member_impl->client, &event, ConnectionTimeoutMs);
     if (net > 0 && event.type == ENET_EVENT_TYPE_CONNECT) {
+        LOG_INFO(Network, "Room client negotiated ENet MTU: {} bytes", event.peer->mtu);
         room_member_impl->nickname = nick;
         room_member_impl->StartLoop();
         room_member_impl->SendJoinRequest(nick, preferred_fake_ip, password, token);

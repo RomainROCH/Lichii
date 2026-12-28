@@ -41,6 +41,7 @@
 #endif
 #include "lichii/configuration/nvidia_dlss_panel.h"
 #include "lichii/configuration/shared_widget.h"
+#include "lichii/configuration/vulkan_device_selection.h"
 
 #ifdef HAS_RESHADE
 #include "lichii/configuration/configure_post_processing.h"
@@ -52,7 +53,7 @@ ConfigureGraphics::ConfigureGraphics(
     const std::function<void(Settings::AspectRatio, Settings::ResolutionSetup)>&
         update_aspect_ratio_,
     std::shared_ptr<std::vector<ConfigurationShared::Tab*>> group_,
-    const ConfigurationShared::Builder& builder, QWidget* parent)
+    const ConfigurationShared::Builder& builder, QWidget* parent, u64 program_id)
     : ConfigurationShared::Tab(group_, parent), ui{std::make_unique<Ui::ConfigureGraphics>()},
       records{records_}, expose_compute_option{expose_compute_option_},
       update_aspect_ratio{update_aspect_ratio_}, system{system_},
@@ -62,7 +63,7 @@ ConfigureGraphics::ConfigureGraphics(
 
     ui->setupUi(this);
 
-    Setup(builder);
+    Setup(builder, Settings::ResolutionScaleLockedTo1X(program_id));
 
     for (const auto& device : vulkan_devices) {
         vulkan_device_combobox->addItem(device);
@@ -121,10 +122,12 @@ ConfigureGraphics::ConfigureGraphics(
         update_aspect_ratio(ratio, setup);
     };
 
-    connect(aspect_ratio_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            update_screenshot_info);
-    connect(resolution_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
-            update_screenshot_info);
+    if (resolution_combobox) {
+        connect(aspect_ratio_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                update_screenshot_info);
+        connect(resolution_combobox, QOverload<int>::of(&QComboBox::currentIndexChanged),
+                update_screenshot_info);
+    }
 
     api_combobox->setEnabled(!UISettings::values.has_broken_vulkan && api_combobox->isEnabled());
     ui->api_widget->setEnabled(
@@ -177,14 +180,7 @@ void ConfigureGraphics::PopulateVSyncModeSelection(bool use_setting) {
     if (!Settings::IsConfiguringGlobal()) {
         vsync_restore_global_button->setVisible(!Settings::values.vsync_mode.UsingGlobal());
 
-        const Settings::VSyncMode global_vsync_mode = Settings::values.vsync_mode.GetValue(true);
-        vsync_restore_global_button->setEnabled(
-            ((backend == Settings::RendererBackend::OpenGL_GLSL ||
-              backend == Settings::RendererBackend::OpenGL_GLASM ||
-              backend == Settings::RendererBackend::OpenGL_SPIRV) &&
-             (global_vsync_mode == Settings::VSyncMode::Immediate ||
-              global_vsync_mode == Settings::VSyncMode::Fifo)) ||
-            backend == Settings::RendererBackend::Vulkan);
+        vsync_restore_global_button->setEnabled(backend == Settings::RendererBackend::Vulkan);
     }
 }
 
@@ -213,7 +209,7 @@ ConfigureGraphics::~ConfigureGraphics() = default;
 
 void ConfigureGraphics::SetConfiguration() {}
 
-void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
+void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool resolution_locked) {
     QLayout* api_layout = ui->api_widget->layout();
     QWidget* api_grid_widget = new QWidget(this);
     QVBoxLayout* api_grid_layout = new QVBoxLayout(api_grid_widget);
@@ -232,6 +228,14 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #endif
 
     for (const auto setting : Settings::values.linkage.by_category[Settings::Category::Renderer]) {
+        if (resolution_locked && setting->Id() == Settings::values.resolution_setup.Id()) {
+            auto* label = new QLabel(
+                tr("Resolution: Locked to 1x so turf points and the special gauge count correctly."),
+                this);
+            label->setWordWrap(true);
+            hold_graphics.emplace(setting->Id(), label);
+            continue;
+        }
 #ifndef HAS_RESHADE
         if (setting->Id() == Settings::values.post_shader_enabled.Id()) {
             continue;
@@ -248,6 +252,12 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 #if !defined(_WIN32) && !defined(__linux__)
         // FSR 4 runs through AMD's runtime on Windows and the fsr4-vk port on Linux.
         if (setting->Id() == Settings::values.amd_fsr4.Id()) {
+            continue;
+        }
+#endif
+#ifndef _WIN32
+        // GPU priority is a Windows scheduling control; elsewhere the engine leaves it alone.
+        if (setting->Id() == Settings::values.frame_gen_flyhigh_gpu_priority.Id()) {
             continue;
         }
 #endif
@@ -382,6 +392,18 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
             nvidia_dlss_panel = new NvidiaDlssPanel(group);
             group_layout->addWidget(nvidia_dlss_panel);
             hold_graphics.emplace(setting->Id(), group);
+        } else if (auto* options = nvidia_dlss_panel != nullptr
+                                       ? nvidia_dlss_panel->findChild<QVBoxLayout*>(
+                                             QStringLiteral("dlssRuntimeOptions"))
+                                       : nullptr;
+                   options != nullptr &&
+                   (setting->Id() == Settings::values.nvidia_dlss_quality.Id() ||
+                    setting->Id() == Settings::values.nvidia_dlss_preset.Id())) {
+            if (auto* row = qobject_cast<QBoxLayout*>(widget->layout())) {
+                row->setDirection(QBoxLayout::TopToBottom);
+                row->setSpacing(6);
+            }
+            options->addWidget(widget);
 #endif
         } else if (setting->Id() == Settings::values.amd_fsr4.Id()) {
             // AMD's files and a download button under the checkbox, shown for GPUs FSR 4 runs on.
@@ -437,7 +459,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
         const auto update_visible = [=] {
             const bool on = frame_gen_checkbox->isChecked();
             const bool flyhigh = chosen(Settings::FrameGenType::FlyHigh);
-            const std::array<std::pair<u32, bool>, 7> shown{{
+            const std::array<std::pair<u32, bool>, 9> shown{{
                 {Settings::values.frame_gen_type.Id(), on},
                 {Settings::values.frame_gen_multiplier.Id(), on},
                 {Settings::values.frame_gen_target_rate.Id(), on},
@@ -445,6 +467,8 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
                 {Settings::values.frame_gen_flow_scale.Id(), on && !flyhigh},
                 {Settings::values.frame_gen_queue_target.Id(), on},
                 {Settings::values.frame_gen_flyhigh_protect_hud.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_precise_motion.Id(), on && flyhigh},
+                {Settings::values.frame_gen_flyhigh_gpu_priority.Id(), on && flyhigh},
             }};
             for (const auto& [id, visible] : shown) {
                 if (const auto it = hold_graphics.find(id); it != hold_graphics.end()) {
@@ -544,22 +568,14 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder) {
 }
 
 const QString ConfigureGraphics::TranslateVSyncMode(VkPresentModeKHR mode,
-                                                    Settings::RendererBackend backend) const {
+                                                    Settings::RendererBackend) const {
     switch (mode) {
     case VK_PRESENT_MODE_IMMEDIATE_KHR:
-        return (backend == Settings::RendererBackend::OpenGL_GLSL ||
-                backend == Settings::RendererBackend::OpenGL_GLASM ||
-                backend == Settings::RendererBackend::OpenGL_SPIRV)
-                   ? tr("Off")
-                   : QStringLiteral("Immediate (%1)").arg(tr("VSync Off"));
+        return QStringLiteral("Immediate (%1)").arg(tr("VSync Off"));
     case VK_PRESENT_MODE_MAILBOX_KHR:
         return QStringLiteral("Mailbox (%1)").arg(tr("Recommended"));
     case VK_PRESENT_MODE_FIFO_KHR:
-        return (backend == Settings::RendererBackend::OpenGL_GLSL ||
-                backend == Settings::RendererBackend::OpenGL_GLASM ||
-                backend == Settings::RendererBackend::OpenGL_SPIRV)
-                   ? tr("On")
-                   : QStringLiteral("FIFO (%1)").arg(tr("VSync On"));
+        return QStringLiteral("FIFO (%1)").arg(tr("VSync On"));
     case VK_PRESENT_MODE_FIFO_RELAXED_KHR:
         return QStringLiteral("FIFO Relaxed");
     default:
@@ -568,11 +584,15 @@ const QString ConfigureGraphics::TranslateVSyncMode(VkPresentModeKHR mode,
 }
 
 int ConfigureGraphics::FindIndex(u32 enumeration, int value) const {
-    for (u32 i = 0; enumeration < combobox_translations.size() &&
-                    i < combobox_translations.at(enumeration).size();
-         i++)
-        if (combobox_translations.at(enumeration)[i].first == u32(value))
+    const auto it = combobox_translations.find(enumeration);
+    if (it == combobox_translations.end()) {
+        return -1;
+    }
+    for (u32 i = 0; i < it->second.size(); i++) {
+        if (it->second[i].first == u32(value)) {
             return i;
+        }
+    }
     return -1;
 }
 
@@ -586,28 +606,22 @@ void ConfigureGraphics::ApplyConfiguration() {
 
     Settings::RefreshNvidiaDlssRuntimeSettings();
 
-    Settings::values.vulkan_device.SetGlobal(true);
     auto const index = Settings::EnumMetadata<Settings::RendererBackend>::Index();
-    if (Settings::IsConfiguringGlobal() ||
-        (!Settings::IsConfiguringGlobal() && api_restore_global_button->isEnabled())) {
-        auto backend =
-            index >= combobox_translations.size() ||
-                    size_t(api_combobox->currentIndex()) >= combobox_translations.at(index).size()
-                ? Settings::values.renderer_backend.GetValue()
-                : Settings::RendererBackend(
-                      combobox_translations.at(index)[api_combobox->currentIndex()].first);
-        switch (backend) {
-        case Settings::RendererBackend::Vulkan:
-            Settings::values.vulkan_device.SetGlobal(Settings::IsConfiguringGlobal());
-            Settings::values.vulkan_device.SetValue(vulkan_device_combobox->currentIndex());
-            break;
-        case Settings::RendererBackend::OpenGL_GLSL:
-        case Settings::RendererBackend::OpenGL_SPIRV:
-        case Settings::RendererBackend::OpenGL_GLASM:
-        case Settings::RendererBackend::Null:
-            break;
+    const bool apply_backend_selection =
+        Settings::IsConfiguringGlobal() ||
+        (!Settings::IsConfiguringGlobal() && api_restore_global_button->isEnabled());
+    auto backend = Settings::values.renderer_backend.GetValue();
+    if (apply_backend_selection) {
+        const auto it = combobox_translations.find(index);
+        const int current = api_combobox->currentIndex();
+        if (it != combobox_translations.end() && current >= 0 &&
+            size_t(current) < it->second.size()) {
+            backend = Settings::RendererBackend(it->second[current].first);
         }
     }
+    ConfigurationShared::ApplyVulkanDeviceSelection(
+        Settings::values.vulkan_device, Settings::IsConfiguringGlobal(), apply_backend_selection,
+        backend, vulkan_device_combobox->currentIndex());
 }
 
 void ConfigureGraphics::changeEvent(QEvent* event) {
@@ -680,15 +694,16 @@ Settings::RendererBackend ConfigureGraphics::GetCurrentGraphicsBackend() const {
         auto const index = Settings::EnumMetadata<Settings::RendererBackend>::Index();
         if (!Settings::IsConfiguringGlobal() && !api_restore_global_button->isEnabled())
             return Settings::values.renderer_backend.GetValue(true);
-        return index >= combobox_translations.size() || size_t(api_combobox->currentIndex()) >=
-                                                            combobox_translations.at(index).size()
+        const auto it = combobox_translations.find(index);
+        const int current = api_combobox->currentIndex();
+        return it == combobox_translations.end() || current < 0 ||
+                       size_t(current) >= it->second.size()
                    ? Settings::values.renderer_backend.GetValue()
-                   : Settings::RendererBackend(
-                         combobox_translations.at(index).at(api_combobox->currentIndex()).first);
+                   : Settings::RendererBackend(it->second.at(current).first);
     }();
 
     if (selected_backend == Settings::RendererBackend::Vulkan &&
         UISettings::values.has_broken_vulkan)
-        return Settings::RendererBackend::OpenGL_GLSL;
+        return Settings::RendererBackend::Null;
     return selected_backend;
 }

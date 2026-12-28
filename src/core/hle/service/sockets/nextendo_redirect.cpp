@@ -9,6 +9,7 @@
 #include <charconv>
 #include <mutex>
 #include <ranges>
+#include <set>
 #include <sstream>
 #include <unordered_map>
 #include <vector>
@@ -20,6 +21,7 @@
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/hle/service/sockets/nextendo_redirect.h"
+#include "core/internal_network/local_redirect.h"
 
 namespace Service::Sockets::Nextendo {
 
@@ -177,6 +179,22 @@ std::optional<std::string> WildcardHostsEntry(const std::vector<HostsEntry>& ent
 
 std::mutex host_mutex;
 std::unordered_map<std::string, std::string> host_for_address;
+std::set<Network::IPv4Address> provider_ipv4;
+std::set<Network::IPv6Address> provider_ipv6;
+
+std::optional<Network::IPv4Address> EndpointIPv4(const Network::SockAddrIn& address) {
+    if (address.family == Network::Domain::INET) {
+        return address.ip;
+    }
+    constexpr std::array<u8, 12> mapped{0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (address.family == Network::Domain::INET6 &&
+        std::ranges::equal(mapped, std::span(address.ip6).first<12>())) {
+        Network::IPv4Address ip;
+        std::ranges::copy(std::span(address.ip6).last<4>(), ip.begin());
+        return ip;
+    }
+    return std::nullopt;
+}
 
 } // namespace
 
@@ -204,7 +222,7 @@ std::optional<Target> Classify(std::string_view host, u64 program_id) {
 }
 
 std::optional<std::string> RedirectAddress(std::string_view host, u64 program_id) {
-    if (!Common::Nextendo::OnlinePlayActive() || ParseIPv4(host)) {
+    if (!Network::LocalRedirect::OnlinePlayAllowed() || ParseIPv4(host)) {
         return std::nullopt;
     }
     const std::string name = Common::ToLower(host);
@@ -230,7 +248,7 @@ std::optional<std::string> RedirectAddress(std::string_view host, u64 program_id
 }
 
 std::string ResolveFqdn(std::string host) {
-    if (Common::Nextendo::OnlinePlayActive() &&
+    if (Network::LocalRedirect::OnlinePlayAllowed() &&
         (host == "accounts.nintendo.com" || host == "api.accounts.nintendo.com")) {
         return "e0d67c509fb203858ebcb2fe3f88c2aa.baas.nintendo.com";
     }
@@ -268,10 +286,48 @@ std::string HostForAddress(const std::string& address) {
     return it == host_for_address.end() ? std::string{} : it->second;
 }
 
+void RememberProviderAddress(const Network::SockAddrIn& address, std::string_view host,
+                             u64 program_id, bool redirected) {
+    if (!Common::Nextendo::GameOnlineEnabled()) {
+        return;
+    }
+    const auto name = Common::ToLower(std::string{host});
+    if (!IsDomainOrSubdomain(name, "nextendo.network") &&
+        !(redirected && Classify(name, program_id))) {
+        return;
+    }
+    std::scoped_lock lock{host_mutex};
+    if (const auto ip = EndpointIPv4(address)) {
+        provider_ipv4.insert(*ip);
+    } else if (address.family == Network::Domain::INET6) {
+        provider_ipv6.insert(address.ip6);
+    }
+}
+
+bool IsProviderEndpoint(const Network::SockAddrIn& address) {
+    if (const auto ip = EndpointIPv4(address)) {
+        if (ip == ParseIPv4(Settings::values.nextendo_server_ip.GetValue()) ||
+            ip == ParseIPv4(Settings::values.nextendo_nat_ip.GetValue())) {
+            return true;
+        }
+        std::scoped_lock lock{host_mutex};
+        return provider_ipv4.contains(*ip);
+    }
+    std::scoped_lock lock{host_mutex};
+    return address.family == Network::Domain::INET6 && provider_ipv6.contains(address.ip6);
+}
+
+void ClearRememberedHosts() {
+    std::scoped_lock lock{host_mutex};
+    host_for_address.clear();
+    provider_ipv4.clear();
+    provider_ipv6.clear();
+}
+
 std::vector<u8> AlpnProtocols(std::string_view host_in, std::span<const u8> requested) {
     std::vector<u8> wire;
     const std::string host = Common::ToLower(std::string{host_in});
-    if (!Common::Nextendo::OnlinePlayActive() ||
+    if (!Network::LocalRedirect::OnlinePlayAllowed() ||
         (host.find("npln") == std::string::npos && !IsDomainOrSubdomain(host, "gs.nintendo.net"))) {
         return wire;
     }
@@ -294,7 +350,7 @@ std::optional<Network::SockAddrIn> RouteGamesync(u64 program_id, Network::SockAd
     constexpr u16 NextendoGamesyncPort = 8463;
     constexpr std::array PokemonScarletViolet{0x0100A3D008C5C000ULL, 0x01008F6008C5E000ULL};
     // An IPv6 address keeps `ip` zero, which the check below reads as "any": only IPv4 is routed.
-    if (!Common::Nextendo::OnlinePlayActive() || address.family != Network::Domain::INET ||
+    if (!Network::LocalRedirect::OnlinePlayAllowed() || address.family != Network::Domain::INET ||
         address.portno != GamesyncPort ||
         std::ranges::find(PokemonScarletViolet, program_id) == PokemonScarletViolet.end()) {
         return std::nullopt;

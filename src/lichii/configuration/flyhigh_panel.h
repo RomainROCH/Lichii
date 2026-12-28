@@ -9,15 +9,19 @@
 
 #include <QWidget>
 
-class QLabel;
-class QPushButton;
+namespace GraphicsPanel {
+class Notice;
+}
+namespace Spotlight {
+class PillButton;
+}
 
 /// Shows the model's licence and downloads it on Accept. True when the model is there afterwards.
 bool DownloadFlyHighModel(QWidget* parent);
 
 /// Turning FlyHigh on: offers the download when the model is missing. Until it is there, Optical
-/// Flow runs in FlyHigh's place.
-void OfferFlyHighModel(QWidget* parent);
+/// Flow runs in FlyHigh's place. Without can_ask it only logs that the model is missing.
+void OfferFlyHighModel(QWidget* parent, bool can_ask = true);
 
 class FlyHighPanel : public QWidget {
 public:
@@ -31,8 +35,6 @@ protected:
 private:
     void Download();
 
-    QLabel* icon_label;
-    QLabel* status_label;
-    QPushButton* download_button;
-    QPushButton* folder_button;
+    GraphicsPanel::Notice* status;
+    Spotlight::PillButton* download_button;
 };
