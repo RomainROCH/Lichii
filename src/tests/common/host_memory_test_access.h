@@ -43,10 +43,6 @@ public:
         return control.backing_size;
     }
 
-    void AllowFastmem() {
-        control.fail_fastmem = false;
-    }
-
     void FailPosixBackingResize() {
         control.fail_posix_backing_resize = true;
     }
